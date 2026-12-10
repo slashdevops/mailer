@@ -5,6 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -290,7 +295,11 @@ func TestMailerSMTP_Send_ConnectionFailure(t *testing.T) {
 
 func TestBuildMessage(t *testing.T) {
 	content := testMailContent(t)
-	msg := string(buildMessage(content))
+	raw, err := buildMessage(content)
+	if err != nil {
+		t.Fatalf("buildMessage: %v", err)
+	}
+	msg := string(raw)
 
 	for _, want := range []string{
 		"From: Test Sender <sender@example.com>\r\n",
@@ -305,6 +314,68 @@ func TestBuildMessage(t *testing.T) {
 	}
 }
 
+// TestBuildMessage_SingleBodyIsUnchanged pins the exact bytes a single-body
+// message renders to, so adding custom headers and multipart/alternative cannot
+// change what a v1.1.0 caller sends.
+func TestBuildMessage_SingleBodyIsUnchanged(t *testing.T) {
+	plain := testMailContent(t)
+
+	html, err := NewMailContentBuilder().
+		WithFromName("Test Sender").
+		WithFromAddress("sender@example.com").
+		WithToName("Test Recipient").
+		WithToAddress("recipient@example.com").
+		WithMimeType(MimeTypeTextHTML).
+		WithSubject("Html").
+		WithBody("<p>line one</p>\n<p>line two</p>").
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		content MailContent
+		want    string
+	}{
+		{
+			name:    "text/plain",
+			content: plain,
+			want: "From: Test Sender <sender@example.com>\r\n" +
+				"To: Test Recipient <recipient@example.com>\r\n" +
+				"Subject: Basic Send Test\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/plain; charset=UTF-8\r\n" +
+				"\r\n" +
+				"This is a basic test.",
+		},
+		{
+			name:    "text/html",
+			content: html,
+			want: "From: Test Sender <sender@example.com>\r\n" +
+				"To: Test Recipient <recipient@example.com>\r\n" +
+				"Subject: Html\r\n" +
+				"MIME-Version: 1.0\r\n" +
+				"Content-Type: text/html; charset=UTF-8\r\n" +
+				"\r\n" +
+				"<p>line one</p>\r\n<p>line two</p>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := buildMessage(tc.content)
+			if err != nil {
+				t.Fatalf("buildMessage: %v", err)
+			}
+			got := string(msg)
+			if got != tc.want {
+				t.Errorf("buildMessage() =\n%q\nwant\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
 func waitForMail(t *testing.T, s *fakeSMTPServer) receivedMail {
 	t.Helper()
 	select {
@@ -313,5 +384,261 @@ func waitForMail(t *testing.T, s *fakeSMTPServer) receivedMail {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the server to receive mail")
 		return receivedMail{}
+	}
+}
+
+// richContent is an HTML message with a text alternative and the RFC 8058
+// one-click unsubscribe headers. Its bodies carry non-ASCII text, a line far
+// longer than 76 characters, trailing spaces and a line starting with a dot.
+func richContent(t *testing.T) MailContent {
+	t.Helper()
+
+	content, err := NewMailContentBuilder().
+		WithFromName("Test Sender").
+		WithFromAddress("sender@example.com").
+		WithToName("Test Recipient").
+		WithToAddress("recipient@example.com").
+		WithMimeType(MimeTypeTextHTML).
+		WithSubject("Campaign").
+		WithBody(richHTML).
+		WithTextBody(richText).
+		WithHeader("List-Unsubscribe", "<https://example.com/unsubscribe?u=123>").
+		WithHeader("List-Unsubscribe-Post", "List-Unsubscribe=One-Click").
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	return content
+}
+
+var (
+	richText = "Hola, señora — 10 € off.  \n" + strings.Repeat("long line ", 40) + "\n.dot line\n=_ and -- are body text"
+	richHTML = "<p>Hola, señora — 10 € off.</p>\n<p>" + strings.Repeat("long line ", 40) + "</p>"
+)
+
+// parseAlternative parses a rendered multipart/alternative message and returns
+// its top-level header and the decoded text and HTML parts with LF endings. It
+// fails the test unless each part declares UTF-8 and quoted-printable.
+func parseAlternative(t *testing.T, raw string) (mail.Header, string, string) {
+	t.Helper()
+
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+
+	mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("parse Content-Type: %v", err)
+	}
+	if mediaType != "multipart/alternative" {
+		t.Fatalf("Content-Type = %q, want multipart/alternative", mediaType)
+	}
+	if !strings.HasPrefix(params["boundary"], "=_") {
+		t.Errorf("boundary = %q, want a =_ prefix", params["boundary"])
+	}
+
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var bodies []string
+	for _, wantType := range []string{"text/plain; charset=UTF-8", "text/html; charset=UTF-8"} {
+		// NextRawPart keeps the transfer encoding, so the header can be checked.
+		part, err := mr.NextRawPart()
+		if err != nil {
+			t.Fatalf("NextRawPart: %v", err)
+		}
+		if got := part.Header.Get("Content-Type"); got != wantType {
+			t.Errorf("part Content-Type = %q, want %q", got, wantType)
+		}
+		if got := part.Header.Get("Content-Transfer-Encoding"); got != "quoted-printable" {
+			t.Errorf("part Content-Transfer-Encoding = %q, want quoted-printable", got)
+		}
+		decoded, err := io.ReadAll(quotedprintable.NewReader(part))
+		if err != nil {
+			t.Fatalf("decode quoted-printable: %v", err)
+		}
+		bodies = append(bodies, strings.ReplaceAll(string(decoded), "\r\n", "\n"))
+	}
+	if _, err := mr.NextRawPart(); !errors.Is(err, io.EOF) {
+		t.Errorf("expected exactly two parts, next part error = %v", err)
+	}
+
+	return msg.Header, bodies[0], bodies[1]
+}
+
+func TestBuildMessage_MultipartAlternative(t *testing.T) {
+	raw, err := buildMessage(richContent(t))
+	if err != nil {
+		t.Fatalf("buildMessage: %v", err)
+	}
+	msg := string(raw)
+
+	// Every line ends in CRLF and stays within RFC 5322's 998-character limit.
+	if bare := strings.Count(msg, "\n") - strings.Count(msg, "\r\n"); bare != 0 {
+		t.Errorf("found %d bare LF line endings", bare)
+	}
+	for _, line := range strings.Split(msg, "\r\n") {
+		if len(line) > 998 {
+			t.Errorf("line of %d characters exceeds 998", len(line))
+		}
+	}
+
+	header, text, html := parseAlternative(t, msg)
+	for name, want := range map[string]string{
+		"From":                  "Test Sender <sender@example.com>",
+		"To":                    "Test Recipient <recipient@example.com>",
+		"Subject":               "Campaign",
+		"MIME-Version":          "1.0",
+		"List-Unsubscribe":      "<https://example.com/unsubscribe?u=123>",
+		"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+	} {
+		if got := header.Get(name); got != want {
+			t.Errorf("header %s = %q, want %q", name, got, want)
+		}
+	}
+	if text != richText {
+		t.Errorf("text part = %q, want %q", text, richText)
+	}
+	if html != richHTML {
+		t.Errorf("html part = %q, want %q", html, richHTML)
+	}
+}
+
+func TestBuildMessage_CustomHeadersOnASingleBody(t *testing.T) {
+	content, err := NewMailContentBuilder().
+		WithFromName("Test Sender").
+		WithFromAddress("sender@example.com").
+		WithToName("Test Recipient").
+		WithToAddress("recipient@example.com").
+		WithSubject("Basic Send Test").
+		WithBody("This is a basic test.").
+		WithHeader("List-Unsubscribe", "<https://example.com/u>").
+		WithHeader("X-Campaign", "spring").
+		Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	raw, err := buildMessage(content)
+	if err != nil {
+		t.Fatalf("buildMessage: %v", err)
+	}
+
+	want := "From: Test Sender <sender@example.com>\r\n" +
+		"To: Test Recipient <recipient@example.com>\r\n" +
+		"Subject: Basic Send Test\r\n" +
+		"List-Unsubscribe: <https://example.com/u>\r\n" +
+		"X-Campaign: spring\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=UTF-8\r\n" +
+		"\r\n" +
+		"This is a basic test."
+	if got := string(raw); got != want {
+		t.Errorf("buildMessage() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderMessage_RedrawsABoundaryFoundInTheBody(t *testing.T) {
+	content, err := htmlBuilder().WithBody("<p>COLLIDE</p>").WithTextBody("text").Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	draws := []string{"COLLIDE", "fresh-boundary"}
+	next := func() string {
+		b := draws[0]
+		draws = draws[1:]
+		return b
+	}
+
+	raw, err := renderMessage(content, next)
+	if err != nil {
+		t.Fatalf("renderMessage: %v", err)
+	}
+
+	msg, err := mail.ReadMessage(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	_, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("parse Content-Type: %v", err)
+	}
+	if got := params["boundary"]; got != "fresh-boundary" {
+		t.Errorf("boundary = %q, want the second draw", got)
+	}
+}
+
+func TestRenderMessage_FailsWhenEveryBoundaryCollides(t *testing.T) {
+	content, err := htmlBuilder().WithTextBody("COLLIDE").Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	_, err = renderMessage(content, func() string { return "COLLIDE" })
+	var mailerErr *MailerError
+	if !errors.As(err, &mailerErr) {
+		t.Fatalf("renderMessage() error = %v, want *MailerError", err)
+	}
+}
+
+func TestRenderMessage_RejectsAnInvalidBoundary(t *testing.T) {
+	content, err := htmlBuilder().WithTextBody("text").Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// A boundary may not end in a space (RFC 2046).
+	_, err = renderMessage(content, func() string { return "bad " })
+	var mailerErr *MailerError
+	if !errors.As(err, &mailerErr) {
+		t.Fatalf("renderMessage() error = %v, want *MailerError", err)
+	}
+}
+
+func TestRandomBoundary(t *testing.T) {
+	a, b := randomBoundary(), randomBoundary()
+	if a == b {
+		t.Errorf("two boundaries are equal: %q", a)
+	}
+	for _, boundary := range []string{a, b} {
+		if !strings.HasPrefix(boundary, "=_") {
+			t.Errorf("boundary %q lacks the =_ prefix", boundary)
+		}
+		if err := multipart.NewWriter(io.Discard).SetBoundary(boundary); err != nil {
+			t.Errorf("boundary %q is not valid: %v", boundary, err)
+		}
+	}
+}
+
+func TestMailerSMTP_Send_MultipartAlternativeEndToEnd(t *testing.T) {
+	server := newFakeSMTPServer(t, fakeSMTPServer{})
+
+	m, err := NewMailerSMTP(MailerSMTPConf{SMTPHost: server.host(), SMTPPort: server.port()})
+	if err != nil {
+		t.Fatalf("failed to create mailer: %v", err)
+	}
+
+	if err := m.Send(context.Background(), richContent(t)); err != nil {
+		t.Fatalf("Send returned error: %v", err)
+	}
+
+	rec := waitForMail(t, server)
+	if len(rec.to) != 1 || !strings.Contains(rec.to[0], "recipient@example.com") {
+		t.Errorf("unexpected RCPT TO: %v", rec.to)
+	}
+
+	header, text, html := parseAlternative(t, rec.data)
+	if got := header.Get("List-Unsubscribe-Post"); got != "List-Unsubscribe=One-Click" {
+		t.Errorf("List-Unsubscribe-Post = %q", got)
+	}
+	if got := header.Get("List-Unsubscribe"); got != "<https://example.com/unsubscribe?u=123>" {
+		t.Errorf("List-Unsubscribe = %q", got)
+	}
+	if text != richText {
+		t.Errorf("text part = %q, want %q", text, richText)
+	}
+	if html != richHTML {
+		t.Errorf("html part = %q, want %q", html, richHTML)
 	}
 }

@@ -28,6 +28,8 @@ classDiagram
         +MimeType() MimeType
         +Subject() string
         +Body() string
+        +TextBody() string
+        +Headers() []Header
     }
     class MailerSMTP
     class APIMailer
@@ -57,8 +59,15 @@ content.ToName()        // string
 content.ToAddress()     // string
 content.MimeType()      // mailer.MimeType (text/plain | text/html)
 content.Subject()       // string
-content.Body()          // string
+content.Body()          // string, in MimeType()
+content.TextBody()      // string: plain-text alternative of an HTML body, or ""
+content.Headers()       // []mailer.Header{Name, Value}: custom headers, in order
 ```
+
+When `TextBody()` is not empty, send both bodies (a provider's text and HTML
+fields, or `multipart/alternative`). Send every entry of `Headers()` as a header
+on the message; the builder has already validated the names and values and
+refused the fields a transport sets itself.
 
 ## Example: an HTTP API backend
 

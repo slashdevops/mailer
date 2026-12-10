@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Custom headers: `MailContentBuilder.WithHeader(name, value)` and
+  `MailContent.Headers() []Header`, for fields such as the RFC 8058 one-click
+  unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and
+  Yahoo require for bulk mail. `Build` validates the name (RFC 5322 field name)
+  and value (printable ASCII, no CR/LF/NUL), rejects duplicates in any letter
+  case and more than `ValidMaxHeaders` headers, and refuses the fields the
+  library sets or that would add a recipient (`From`, `To`, `Cc`, `Bcc`,
+  `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To`, `Sender`,
+  `Return-Path`, `Content-*`, `Resent-*`). SMTP writes them after `Subject`;
+  Mailgun sends them as `h:<Name>` fields.
+- A plain-text alternative to an HTML body: `MailContentBuilder.WithTextBody(text)`
+  and `MailContent.TextBody()`. SMTP then sends `multipart/alternative` (text
+  part first, HTML part last, UTF-8, quoted-printable, random boundary);
+  Mailgun sends the `text` field beside `html`.
+- `ValidMaxHeaders`, `ValidMinHeaderNameLength`, `ValidMaxHeaderNameLength`,
+  `ValidMinHeaderValueLength` and `ValidMaxHeaderValueLength` constants.
+- Both additions are backwards compatible: a message without custom headers
+  and without a text alternative renders byte for byte as in v1.1.0 (pinned by
+  a test), and `MailContent` stays comparable with `==`.
+
+## [1.1.0] - 2026-08-29
+
+### Added
+
 - `MailerMailgun`, a second built-in transport delivering through Mailgun's
   messages HTTP API over HTTPS. It reaches providers from environments that
   block outbound SMTP ports and reports delivery failures synchronously rather
@@ -16,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeout, retry policy and connection pool are inherited rather than
   duplicated; refuses a non-`https` URL, because the API key travels as a
   basic-auth header on every request.
+
+## [1.0.0] - 2026-07-11
+
+### Added
+
 - Exported read accessors on `MailContent` (`FromName`, `FromAddress`, `ToName`,
   `ToAddress`, `MimeType`, `Subject`, `Body`) so external `MailerService`
   implementations can read message fields.

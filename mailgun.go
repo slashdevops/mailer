@@ -64,9 +64,12 @@ type MailerMailgunConf struct {
 // # The wire format is form-encoded, not JSON
 //
 // Mailgun's messages endpoint takes application/x-www-form-urlencoded. The
-// fields are from, to, subject, and exactly one of text or html -- chosen from
-// the MailContent MIME type, so an HTML template does not arrive as visible
-// source. Authentication is HTTP basic with the literal username "api".
+// fields are from, to, subject, and text or html -- chosen from the
+// MailContent MIME type, so an HTML template does not arrive as visible source.
+// An HTML message with a text alternative (MailContent.TextBody) sends both,
+// and Mailgun builds the multipart/alternative message. Each custom header
+// (MailContent.Headers) is an "h:<Name>" field. Authentication is HTTP basic
+// with the literal username "api".
 type MailerMailgun struct {
 	apiURL string
 	apiKey string
@@ -133,6 +136,15 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 		form.Set("html", content.Body())
 	} else {
 		form.Set("text", content.Body())
+	}
+
+	// Build guarantees a text alternative only accompanies an HTML body.
+	if text := content.TextBody(); text != "" {
+		form.Set("text", text)
+	}
+
+	for _, h := range content.Headers() {
+		form.Add("h:"+h.Name, h.Value)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.apiURL, strings.NewReader(form.Encode()))

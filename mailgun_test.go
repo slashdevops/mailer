@@ -296,3 +296,39 @@ func TestMailerMailgunHonoursACancelledContext(t *testing.T) {
 		t.Error("a request was sent despite the context already being cancelled")
 	}
 }
+
+// An HTML message with a text alternative sends both bodies, and each custom
+// header travels as an "h:<Name>" field, as Mailgun documents.
+func TestMailerMailgunSendsTextAlternativeAndCustomHeaders(t *testing.T) {
+	srv, got := mailgunServer(t, http.StatusOK, `{"message":"Queued. Thank you."}`)
+
+	if err := newTestMailgun(t, srv, "key-secret").Send(t.Context(), richContent(t)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	for field, want := range map[string]string{
+		"html":                    richHTML,
+		"text":                    richText,
+		"h:List-Unsubscribe":      "<https://example.com/unsubscribe?u=123>",
+		"h:List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+	} {
+		if values := got.form[field]; len(values) != 1 || values[0] != want {
+			t.Errorf("form[%q] = %q, want [%q]", field, values, want)
+		}
+	}
+}
+
+// A message without custom headers sends no "h:" field at all.
+func TestMailerMailgunSendsNoHeaderFieldsWithoutCustomHeaders(t *testing.T) {
+	srv, got := mailgunServer(t, http.StatusOK, `{}`)
+
+	if err := newTestMailgun(t, srv, "key-secret").Send(t.Context(), testMailContent(t)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	for field := range got.form {
+		if strings.HasPrefix(field, "h:") {
+			t.Errorf("unexpected header field %q", field)
+		}
+	}
+}

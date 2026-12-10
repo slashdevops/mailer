@@ -23,6 +23,19 @@ const (
 	ValidMaxSubjectLength     = 255
 	ValidMinBodyLength        = 1
 	ValidMaxBodyLength        = 1 << 18 // 256 KiB, large enough for rich HTML bodies.
+
+	// ValidMaxHeaders caps how many custom headers one message may carry.
+	ValidMaxHeaders = 32
+	// ValidMinHeaderNameLength and ValidMaxHeaderNameLength bound a custom
+	// header field name. 76 keeps "Name: " within the 78-character line RFC
+	// 5322 recommends.
+	ValidMinHeaderNameLength = 1
+	ValidMaxHeaderNameLength = 76
+	// ValidMinHeaderValueLength and ValidMaxHeaderValueLength bound a custom
+	// header value. Headers are not folded, so name, ": " and value together
+	// must stay below RFC 5322's hard limit of 998 characters per line.
+	ValidMinHeaderValueLength = 1
+	ValidMaxHeaderValueLength = 900
 )
 
 // ValidMimeType lists the accepted MIME types separated by "|".
@@ -72,6 +85,32 @@ func (e *MailerError) Error() string {
 // Unwrap exposes the wrapped error for errors.Is/errors.As.
 func (e *MailerError) Unwrap() error { return e.Err }
 
+// Header is a custom header field carried by a MailContent, such as
+// List-Unsubscribe. Add one with MailContentBuilder.WithHeader and read them
+// back with MailContent.Headers.
+type Header struct {
+	Name  string
+	Value string
+}
+
+// reservedHeaders are the header fields the package writes itself or that
+// would change who receives the message. A custom header may not set them, in
+// any letter case. Every Content-* and Resent-* field is reserved as well (see
+// isReservedHeader).
+var reservedHeaders = map[string]struct{}{
+	"from":         {},
+	"to":           {},
+	"cc":           {},
+	"bcc":          {},
+	"subject":      {},
+	"date":         {},
+	"message-id":   {},
+	"mime-version": {},
+	"reply-to":     {},
+	"sender":       {},
+	"return-path":  {},
+}
+
 // MailContent is an immutable, validated email message. Instances are created
 // exclusively through MailContentBuilder so that every field is validated before
 // it can be dispatched. The fields are unexported to keep the value immutable;
@@ -84,6 +123,12 @@ type MailContent struct {
 	mimeType    MimeType
 	subject     string
 	body        string
+	textBody    string
+	// headers holds the custom headers rendered as "Name: value\r\n" lines.
+	// A string rather than a slice keeps MailContent comparable with ==, as
+	// it was before custom headers existed. Validation guarantees a name has
+	// no colon and a value no line break, so the encoding is unambiguous.
+	headers string
 }
 
 // FromName returns the sender display name.
@@ -104,12 +149,37 @@ func (c MailContent) MimeType() MimeType { return c.mimeType }
 // Subject returns the message subject.
 func (c MailContent) Subject() string { return c.subject }
 
-// Body returns the message body.
+// Body returns the message body, in the MIME type MimeType reports.
 func (c MailContent) Body() string { return c.body }
+
+// TextBody returns the plain-text alternative of an HTML message, or "" when
+// the message has a single body. When it is set, MimeType is MimeTypeTextHTML,
+// Body is the HTML part and transports send both (multipart/alternative over
+// SMTP).
+func (c MailContent) TextBody() string { return c.textBody }
+
+// Headers returns the custom header fields in the order they were added, or
+// nil when there are none. The returned slice is a copy; changing it does not
+// change the message.
+func (c MailContent) Headers() []Header {
+	if c.headers == "" {
+		return nil
+	}
+
+	lines := strings.Split(strings.TrimSuffix(c.headers, "\r\n"), "\r\n")
+	headers := make([]Header, 0, len(lines))
+	for _, line := range lines {
+		name, value, _ := strings.Cut(line, ": ")
+		headers = append(headers, Header{Name: name, Value: value})
+	}
+
+	return headers
+}
 
 // MailContentBuilder builds and validates MailContent using a fluent API.
 type MailContentBuilder struct {
 	mailContent MailContent
+	headers     []Header
 }
 
 // NewMailContentBuilder returns a builder pre-configured with a text/plain MIME type.
@@ -164,6 +234,32 @@ func (b *MailContentBuilder) WithBody(body string) *MailContentBuilder {
 	return b
 }
 
+// WithTextBody sets a plain-text alternative to an HTML body. It requires
+// MimeTypeTextHTML: the message then carries the text part and the HTML part
+// (multipart/alternative over SMTP), and mail clients that do not render HTML
+// show the text. An empty text means no alternative.
+func (b *MailContentBuilder) WithTextBody(text string) *MailContentBuilder {
+	b.mailContent.textBody = text
+	return b
+}
+
+// WithHeader adds a custom header field, such as the RFC 8058 one-click
+// unsubscribe pair:
+//
+//	WithHeader("List-Unsubscribe", "<https://example.com/unsubscribe?u=123>").
+//	WithHeader("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")
+//
+// Headers are sent in the order they are added. Build rejects a name that is
+// not an RFC 5322 field name, a value that is empty, too long or not printable
+// ASCII, a name given twice (in any letter case), more than ValidMaxHeaders
+// headers, and the fields the package sets itself or that would add a
+// recipient: From, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version,
+// Reply-To, Sender, Return-Path and every Content-* and Resent-* field.
+func (b *MailContentBuilder) WithHeader(name, value string) *MailContentBuilder {
+	b.headers = append(b.headers, Header{Name: name, Value: value})
+	return b
+}
+
 // Build validates every field and returns an immutable MailContent, or a
 // *MailerError describing the first validation failure.
 func (b *MailContentBuilder) Build() (MailContent, error) {
@@ -212,7 +308,97 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 		return MailContent{}, err
 	}
 
+	if c.textBody != "" {
+		if c.mimeType != MimeTypeTextHTML {
+			return MailContent{}, &MailerError{Message: fmt.Sprintf("textBody requires mimeType %s", MimeTypeTextHTML)}
+		}
+		if err := validateLength("textBody", c.textBody, ValidMinBodyLength, ValidMaxBodyLength); err != nil {
+			return MailContent{}, err
+		}
+	}
+
+	headers, err := encodeHeaders(b.headers)
+	if err != nil {
+		return MailContent{}, err
+	}
+	c.headers = headers
+
 	return c, nil
+}
+
+// encodeHeaders validates the custom headers and renders them as CRLF
+// terminated "Name: value" lines.
+func encodeHeaders(headers []Header) (string, error) {
+	if len(headers) > ValidMaxHeaders {
+		return "", &MailerError{Message: fmt.Sprintf("at most %d custom headers are allowed", ValidMaxHeaders)}
+	}
+
+	var b strings.Builder
+	seen := make(map[string]struct{}, len(headers))
+	for _, h := range headers {
+		if err := validateHeader(h); err != nil {
+			return "", err
+		}
+
+		key := strings.ToLower(h.Name)
+		if _, dup := seen[key]; dup {
+			return "", &MailerError{Message: fmt.Sprintf("header %q is set more than once", h.Name)}
+		}
+		seen[key] = struct{}{}
+
+		writeHeader(&b, h.Name, h.Value)
+	}
+
+	return b.String(), nil
+}
+
+// validateHeader checks one custom header field.
+func validateHeader(h Header) error {
+	if err := validateLength("header name", h.Name, ValidMinHeaderNameLength, ValidMaxHeaderNameLength); err != nil {
+		return err
+	}
+
+	// RFC 5322 section 3.6.8: a field name is printable US-ASCII except colon,
+	// which also excludes space and control characters.
+	for i := 0; i < len(h.Name); i++ {
+		if c := h.Name[i]; c < '!' || c > '~' || c == ':' {
+			return &MailerError{Message: fmt.Sprintf("header name %q must be printable ASCII without spaces or colons", h.Name)}
+		}
+	}
+
+	if isReservedHeader(h.Name) {
+		return &MailerError{Message: fmt.Sprintf("header %q is set by the mailer and cannot be overridden", h.Name)}
+	}
+
+	field := fmt.Sprintf("header %q value", h.Name)
+	if err := validateLength(field, h.Value, ValidMinHeaderValueLength, ValidMaxHeaderValueLength); err != nil {
+		return err
+	}
+	if err := validateHeaderSafe(field, h.Value); err != nil {
+		return err
+	}
+
+	// Raw 8-bit bytes are not valid in a header; tab and printable ASCII are.
+	for i := 0; i < len(h.Value); i++ {
+		if c := h.Value[i]; c != '\t' && (c < ' ' || c > '~') {
+			return &MailerError{Message: fmt.Sprintf("%s must contain only printable ASCII characters", field)}
+		}
+	}
+
+	return nil
+}
+
+// isReservedHeader reports whether a custom header would override a field the
+// package controls or add a recipient.
+func isReservedHeader(name string) bool {
+	key := strings.ToLower(name)
+	if _, ok := reservedHeaders[key]; ok {
+		return true
+	}
+
+	// Content-* describes the MIME structure the transport renders; Resent-*
+	// can name additional recipients.
+	return strings.HasPrefix(key, "content-") || strings.HasPrefix(key, "resent-")
 }
 
 func validateLength(field, value string, minLen, maxLen int) error {

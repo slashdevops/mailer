@@ -162,7 +162,8 @@ func (s *fakeSMTPServer) handle(conn net.Conn) {
 				if dl == ".\r\n" || dl == ".\n" {
 					break
 				}
-				body.WriteString(dl)
+				// Undo dot-stuffing (RFC 5321 section 4.5.2) as a real server does.
+				body.WriteString(strings.TrimPrefix(dl, "."))
 			}
 			rec.data = body.String()
 			write("250 2.0.0 OK: queued")

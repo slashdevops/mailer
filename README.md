@@ -47,6 +47,8 @@ flowchart LR
 - **TLS-capable SMTP** — implicit TLS (SMTPS, port 465) and opportunistic/required STARTTLS, PLAIN auth, configurable dial timeout and EHLO name.
 - **Mailgun HTTP API** — `MailerMailgun` posts to the messages endpoint over HTTPS, which reaches providers from environments that block outbound SMTP ports and reports delivery failures synchronously instead of by bounce. Bring your own `*http.Client` to inherit an existing timeout and pool.
 - **Validated, injection-safe content** — a fluent `MailContentBuilder` validates addresses, MIME type, and lengths, and rejects CR/LF/NUL in header fields (SMTP header-injection protection).
+- **Custom headers** — `WithHeader` adds fields such as the RFC 8058 one-click unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and Yahoo require for bulk mail. Names and values are validated, and the headers the library sets or that would add a recipient are refused.
+- **HTML with a plain-text alternative** — `WithTextBody` adds a text part beside an HTML body; SMTP sends `multipart/alternative` (UTF-8, quoted-printable) and Mailgun sends its `text` and `html` fields.
 - **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`).
 - **Zero third-party dependencies** — standard library only.
 
@@ -229,9 +231,39 @@ stateDiagram-v2
 - `Stop()` is idempotent and safe from multiple goroutines. It stops accepting work, closes the queue, and **drains queued messages** before returning.
 - Cancelling `Ctx` stops workers promptly **without** draining; use it for hard shutdown and `Stop()` for graceful shutdown.
 
+## Custom headers and a plain-text alternative
+
+Bulk and campaign mail should carry one-click unsubscribe headers (RFC 8058) and a plain-text part beside the HTML one:
+
+```go
+content, err := mailer.NewMailContentBuilder().
+	WithFromName("Newsletter").
+	WithFromAddress("news@example.com").
+	WithToName("Customer").
+	WithToAddress("customer@example.com").
+	WithMimeType(mailer.MimeTypeTextHTML).
+	WithSubject("Spring update").
+	WithBody("<p>Hello!</p>").
+	WithTextBody("Hello!").
+	WithHeader("List-Unsubscribe", "<https://example.com/unsubscribe?u=123>").
+	WithHeader("List-Unsubscribe-Post", "List-Unsubscribe=One-Click").
+	Build()
+```
+
+- `WithTextBody` requires `MimeTypeTextHTML`. With it, `MailerSMTP` sends `multipart/alternative`: the text part first, the HTML part last, both UTF-8 and quoted-printable, under a random boundary. Without it, the message is rendered exactly as before.
+- `MailerMailgun` sends the text as the `text` field beside `html`, and each custom header as an `h:<Name>` field.
+- `WithHeader` keeps the order headers are added. `Build` rejects a name that is not an RFC 5322 field name (printable ASCII, no space or colon), an empty value, a value with CR/LF/NUL or non-ASCII bytes, a name given twice in any letter case, more than `ValidMaxHeaders` headers, and the fields the library sets or that would add a recipient: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To`, `Sender`, `Return-Path`, and every `Content-*` and `Resent-*` field.
+
+```mermaid
+flowchart TD
+    B["Build()"] --> T{"TextBody set?"}
+    T -- no --> S["single part<br/>Content-Type: text/plain or text/html<br/>(unchanged from v1.1.0)"]
+    T -- yes --> M["multipart/alternative<br/>1. text/plain (quoted-printable)<br/>2. text/html (quoted-printable)"]
+```
+
 ## Custom transports
 
-`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `MimeType()`, `Subject()`, `Body()`), so any backend can implement `MailerService`:
+`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `MimeType()`, `Subject()`, `Body()`, `TextBody()`, `Headers()`), so any backend can implement `MailerService`:
 
 ```go
 type ConsoleMailer struct{}
@@ -264,7 +296,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [DEVELOPMENT_GUIDELINES.md](DEVELOPME
 
 ## Security
 
-Report vulnerabilities per [SECURITY.md](SECURITY.md). The builder rejects header-injection attempts (CR/LF/NUL in header fields), and the SMTP backend supports `RequireTLS` to avoid sending credentials or content over unencrypted connections.
+Report vulnerabilities per [SECURITY.md](SECURITY.md). The builder rejects header-injection attempts (CR/LF/NUL in header fields, and custom headers that would override a library-set field or add a recipient), and the SMTP backend supports `RequireTLS` to avoid sending credentials or content over unencrypted connections.
 
 ## License
 

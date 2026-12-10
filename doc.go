@@ -22,6 +22,11 @@ Key features:
     PLAIN auth, and a configurable dial timeout and EHLO name.
   - Validated, injection-safe message construction via MailContentBuilder
     (CR/LF/NUL are rejected in header fields).
+  - Custom headers (MailContentBuilder.WithHeader), such as the RFC 8058
+    one-click unsubscribe pair, validated so they cannot override a field the
+    package sets or add a recipient.
+  - An optional plain-text alternative to an HTML body
+    (MailContentBuilder.WithTextBody), sent as multipart/alternative over SMTP.
   - Structured logging (log/slog) and typed, wrappable errors.
 
 Typical usage:

@@ -1,11 +1,18 @@
 package mailer
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
+	"mime"
+	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -27,6 +34,9 @@ const (
 	DefaultSMTPLocalName = "localhost"
 	// implicitTLSPort is the well-known port that expects TLS from the first byte.
 	implicitTLSPort = 465
+	// maxBoundaryAttempts bounds how many boundaries are drawn before giving up
+	// on one that does not occur in the encoded parts.
+	maxBoundaryAttempts = 8
 )
 
 // MailerSMTPConf configures the SMTP transport.
@@ -147,11 +157,16 @@ func (m *MailerSMTP) Send(ctx context.Context, content MailContent) error {
 		return &MailerError{Message: "failed to set SMTP recipient", Err: err}
 	}
 
+	msg, err := buildMessage(content)
+	if err != nil {
+		return err
+	}
+
 	writer, err := client.Data()
 	if err != nil {
 		return &MailerError{Message: "failed to start SMTP data transfer", Err: err}
 	}
-	if _, err := writer.Write(buildMessage(content)); err != nil {
+	if _, err := writer.Write(msg); err != nil {
 		return &MailerError{Message: "failed to write SMTP message", Err: err}
 	}
 	if err := writer.Close(); err != nil {
@@ -221,16 +236,103 @@ func (m *MailerSMTP) tlsClientConfig() *tls.Config {
 }
 
 // buildMessage renders RFC 5322 headers and body using CRLF line endings.
-func buildMessage(content MailContent) []byte {
+func buildMessage(content MailContent) ([]byte, error) {
+	return renderMessage(content, randomBoundary)
+}
+
+// renderMessage renders the message, drawing a multipart boundary from
+// newBoundary when the message has a text alternative.
+//
+// A single-body message is rendered exactly as before custom headers and the
+// text alternative existed: the body as is, with LF turned into CRLF. With a
+// text alternative it is multipart/alternative, the text part first and the
+// HTML part last (the last part is the one a client prefers), each UTF-8 and
+// quoted-printable so long lines and non-ASCII text survive any relay.
+func renderMessage(content MailContent, newBoundary func() string) ([]byte, error) {
 	var b strings.Builder
 	writeHeader(&b, "From", fmt.Sprintf("%s <%s>", content.fromName, content.fromAddress))
 	writeHeader(&b, "To", fmt.Sprintf("%s <%s>", content.toName, content.toAddress))
 	writeHeader(&b, "Subject", content.subject)
+	b.WriteString(content.headers)
 	writeHeader(&b, "MIME-Version", "1.0")
-	writeHeader(&b, "Content-Type", content.mimeType.String()+"; charset=UTF-8")
+
+	if content.textBody == "" {
+		writeHeader(&b, "Content-Type", content.mimeType.String()+"; charset=UTF-8")
+		b.WriteString("\r\n")
+		b.WriteString(strings.ReplaceAll(content.body, "\n", "\r\n"))
+		return []byte(b.String()), nil
+	}
+
+	parts := []struct{ mimeType, encoded string }{
+		{MimeTypeTextPlain.String(), encodeQuotedPrintable(content.textBody)},
+		{MimeTypeTextHTML.String(), encodeQuotedPrintable(content.body)},
+	}
+
+	boundary, err := pickBoundary(newBoundary, parts[0].encoded, parts[1].encoded)
+	if err != nil {
+		return nil, err
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.SetBoundary(boundary); err != nil {
+		return nil, &MailerError{Message: "invalid multipart boundary", Err: err}
+	}
+
+	for _, p := range parts {
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Type", p.mimeType+"; charset=UTF-8")
+		h.Set("Content-Transfer-Encoding", "quoted-printable")
+
+		// Writes go to a bytes.Buffer, which never fails.
+		w, _ := mw.CreatePart(h)
+		_, _ = w.Write([]byte(p.encoded))
+	}
+	_ = mw.Close()
+
+	writeHeader(&b, "Content-Type", mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": boundary}))
 	b.WriteString("\r\n")
-	b.WriteString(strings.ReplaceAll(content.body, "\n", "\r\n"))
-	return []byte(b.String())
+	b.WriteString(body.String())
+	return []byte(b.String()), nil
+}
+
+// pickBoundary draws boundaries until one occurs in none of the encoded parts.
+func pickBoundary(newBoundary func() string, encodedParts ...string) (string, error) {
+	for range maxBoundaryAttempts {
+		boundary := newBoundary()
+		clash := false
+		for _, p := range encodedParts {
+			if strings.Contains(p, boundary) {
+				clash = true
+				break
+			}
+		}
+		if !clash {
+			return boundary, nil
+		}
+	}
+
+	return "", &MailerError{Message: "failed to find a multipart boundary absent from the message body"}
+}
+
+// randomBoundary returns a boundary that starts with "=_". Quoted-printable
+// output never contains "=_" (an "=" is always followed by two hex digits or a
+// line break), so the boundary cannot occur in a quoted-printable part; the
+// random tail makes it unpredictable as well.
+func randomBoundary() string {
+	var buf [24]byte
+	_, _ = rand.Read(buf[:]) // crypto/rand.Read never returns an error.
+	return "=_" + hex.EncodeToString(buf[:])
+}
+
+// encodeQuotedPrintable encodes s as quoted-printable with CRLF line endings
+// and lines of at most 76 characters.
+func encodeQuotedPrintable(s string) string {
+	var buf bytes.Buffer
+	w := quotedprintable.NewWriter(&buf)
+	_, _ = w.Write([]byte(s)) // writes to a bytes.Buffer never fail.
+	_ = w.Close()
+	return buf.String()
 }
 
 func writeHeader(b *strings.Builder, key, value string) {

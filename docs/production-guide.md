@@ -201,14 +201,40 @@ backend, err := mailer.NewMailerSMTP(mailer.MailerSMTPConf{
 ## 8. Error handling
 
 - `Enqueue` errors mean the service is stopped (`ErrServiceStopped`) or the context is cancelled — surface them to the caller.
-- `Send` errors are logged by the workers via `slog`. All transport errors are `*MailerError` and wrap the underlying cause, so `errors.Is`/`errors.As` work:
+- `Send` errors are logged by the workers via `slog`. All transport errors are `*MailerError` and wrap the underlying cause, so `errors.Is`/`errors.As` work.
+- Each `*MailerError` has a `Kind` that says what failed, so you can react or explain without parsing `Message` (which may quote addresses or the provider's reply). `SMTPCode` holds the SMTP server's reply code when it refused a command (4xx is temporary, 5xx permanent) and `StatusCode` holds Mailgun's HTTP status. `mailer.KindOf(err)` returns the kind of any `Send` error, including the bare context error returned when the context is done before `Send` starts.
 
 ```go
 var mErr *mailer.MailerError
 if errors.As(err, &mErr) {
-	// inspect mErr.Message / errors.Unwrap(mErr)
+	slog.Warn("send failed", "kind", mErr.Kind, "smtp_code", mErr.SMTPCode, "http_status", mErr.StatusCode)
 }
+
+switch mailer.KindOf(err) {
+case mailer.KindAuth:
+	// wrong credentials: tell the admin, do not retry
+case mailer.KindTimeout, mailer.KindConnect:
+	// network: retry with back-off
+}
+if errors.Is(err, mailer.KindRecipientRefused) { /* ... */ }
 ```
+
+| Kind | When | Extra field |
+| ---- | ---- | ----------- |
+| `KindInvalidContent` | `Build()` rejected the message. | — |
+| `KindInvalidConfig` | `NewMailerSMTP` / `NewMailerMailgun` rejected the configuration. | — |
+| `KindConnect` | The dial failed or was refused (also by a `DialContext` hook), the SMTP greeting refused the session, or the HTTP request could not reach Mailgun. | `SMTPCode` for a greeting refusal |
+| `KindTLS` | The TLS handshake failed (implicit TLS or STARTTLS), for example an unverifiable certificate. | — |
+| `KindTLSUnavailable` | `RequireTLS` is set and the server does not offer STARTTLS, or credentials were not sent because the connection to a remote server is not encrypted. | — |
+| `KindAuth` | The server refused SMTP authentication: `SMTPCode` 535 is rejected credentials, 502/503/504 that it does not accept AUTH or the mechanism. | `SMTPCode` |
+| `KindSenderRefused` | The server refused `MAIL FROM`. | `SMTPCode` |
+| `KindRecipientRefused` | The server refused `RCPT TO`. | `SMTPCode` |
+| `KindMessageRefused` | The server refused `DATA` or the message itself. | `SMTPCode` |
+| `KindProtocol` | Another SMTP exchange failed: `EHLO`/`HELO`, or `QUIT` after the message was accepted. | `SMTPCode` |
+| `KindHTTPStatus` | Mailgun answered with a non-2xx status. | `StatusCode` |
+| `KindTimeout` | A deadline passed: the context's, `DialTimeout`, or the HTTP client's timeout. | — |
+| `KindCanceled` | The context was canceled while sending. | — |
+| `KindInternal` | A failure inside the library that no input should cause. | — |
 
 If you need per-message success/failure handling (retries, dead-letter queues), implement it inside a custom `MailerService` that wraps `MailerSMTP`.
 

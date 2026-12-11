@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   addresses with a `net.Dialer` `Control` function. `Send` wraps the hook's
   error in a `*MailerError`. Nil keeps the previous behaviour.
 
+- Typed failures: `MailerError` gains `Kind ErrorKind`, `StatusCode int`
+  (Mailgun's HTTP status) and `SMTPCode int` (the SMTP reply code of a
+  refused command). Every `MailerError` the library returns has a kind:
+  `KindInvalidContent`, `KindInvalidConfig`, `KindConnect`, `KindTLS`,
+  `KindTLSUnavailable`, `KindAuth`, `KindSenderRefused`,
+  `KindRecipientRefused`, `KindMessageRefused`, `KindProtocol`,
+  `KindHTTPStatus`, `KindTimeout`, `KindCanceled` or `KindInternal`. An
+  `ErrorKind` is an `errors.Is` target (`errors.Is(err, mailer.KindAuth)`),
+  and `KindOf(err)` also classifies the bare context error `Send` returns
+  when the context is already done. `Message`, `Err`, the error text and the
+  returned error types are unchanged.
+
 ### Fixed
 
 - The SMTP transport now joins host and port with `net.JoinHostPort`, so a

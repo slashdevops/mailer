@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"mime"
 	"mime/multipart"
@@ -96,19 +97,19 @@ type MailerSMTP struct {
 // NewMailerSMTP validates the configuration and returns an SMTP transport.
 func NewMailerSMTP(conf MailerSMTPConf) (*MailerSMTP, error) {
 	if l := len(conf.SMTPHost); l < ValidMinSMTPHostLength || l > ValidMaxSMTPHostLength {
-		return nil, &MailerError{Message: fmt.Sprintf("SMTPHost must be between %d and %d characters", ValidMinSMTPHostLength, ValidMaxSMTPHostLength)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("SMTPHost must be between %d and %d characters", ValidMinSMTPHostLength, ValidMaxSMTPHostLength)}
 	}
 
 	if conf.SMTPPort < ValidMinSMTPPort || conf.SMTPPort > ValidMaxSMTPPort {
-		return nil, &MailerError{Message: fmt.Sprintf("SMTPPort must be between %d and %d", ValidMinSMTPPort, ValidMaxSMTPPort)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("SMTPPort must be between %d and %d", ValidMinSMTPPort, ValidMaxSMTPPort)}
 	}
 
 	if l := len(conf.Username); l > ValidMaxUsernameLength {
-		return nil, &MailerError{Message: fmt.Sprintf("Username must be at most %d characters", ValidMaxUsernameLength)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("Username must be at most %d characters", ValidMaxUsernameLength)}
 	}
 
 	if l := len(conf.Password); l > ValidMaxPasswordLength {
-		return nil, &MailerError{Message: fmt.Sprintf("Password must be at most %d characters", ValidMaxPasswordLength)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("Password must be at most %d characters", ValidMaxPasswordLength)}
 	}
 
 	dialTimeout := conf.DialTimeout
@@ -149,7 +150,7 @@ func (m *MailerSMTP) Send(ctx context.Context, content MailContent) error {
 	defer client.Close()
 
 	if err := client.Hello(m.localName); err != nil {
-		return &MailerError{Message: "failed to send SMTP EHLO", Err: err}
+		return smtpError(KindProtocol, "failed to send SMTP EHLO", err)
 	}
 
 	if err := m.maybeStartTLS(client); err != nil {
@@ -159,15 +160,15 @@ func (m *MailerSMTP) Send(ctx context.Context, content MailContent) error {
 	if m.username != "" || m.password != "" {
 		auth := smtp.PlainAuth("", m.username, m.password, m.smtpHost)
 		if err := client.Auth(auth); err != nil {
-			return &MailerError{Message: "failed to authenticate with SMTP server", Err: err}
+			return authError(client, m.smtpHost, err)
 		}
 	}
 
 	if err := client.Mail(content.fromAddress); err != nil {
-		return &MailerError{Message: "failed to set SMTP sender", Err: err}
+		return smtpError(KindSenderRefused, "failed to set SMTP sender", err)
 	}
 	if err := client.Rcpt(content.toAddress); err != nil {
-		return &MailerError{Message: "failed to set SMTP recipient", Err: err}
+		return smtpError(KindRecipientRefused, "failed to set SMTP recipient", err)
 	}
 
 	msg, err := buildMessage(content)
@@ -177,16 +178,16 @@ func (m *MailerSMTP) Send(ctx context.Context, content MailContent) error {
 
 	writer, err := client.Data()
 	if err != nil {
-		return &MailerError{Message: "failed to start SMTP data transfer", Err: err}
+		return smtpError(KindMessageRefused, "failed to start SMTP data transfer", err)
 	}
 	if _, err := writer.Write(msg); err != nil {
-		return &MailerError{Message: "failed to write SMTP message", Err: err}
+		return smtpError(KindMessageRefused, "failed to write SMTP message", err)
 	}
 	if err := writer.Close(); err != nil {
-		return &MailerError{Message: "failed to finish SMTP data transfer", Err: err}
+		return smtpError(KindMessageRefused, "failed to finish SMTP data transfer", err)
 	}
 	if err := client.Quit(); err != nil {
-		return &MailerError{Message: "failed to close SMTP session", Err: err}
+		return smtpError(KindProtocol, "failed to close SMTP session", err)
 	}
 
 	return nil
@@ -204,7 +205,7 @@ func (m *MailerSMTP) dial(ctx context.Context) (*smtp.Client, error) {
 		tlsConn := tls.Client(conn, m.tlsClientConfig())
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			conn.Close()
-			return nil, &MailerError{Message: "failed TLS handshake with SMTP server", Err: err}
+			return nil, smtpError(KindTLS, "failed TLS handshake with SMTP server", err)
 		}
 		conn = tlsConn
 	}
@@ -212,7 +213,7 @@ func (m *MailerSMTP) dial(ctx context.Context) (*smtp.Client, error) {
 	client, err := smtp.NewClient(conn, m.smtpHost)
 	if err != nil {
 		conn.Close()
-		return nil, &MailerError{Message: "failed to initialize SMTP client", Err: err}
+		return nil, smtpError(KindConnect, "failed to initialize SMTP client", err)
 	}
 	return client, nil
 }
@@ -227,13 +228,13 @@ func (m *MailerSMTP) maybeStartTLS(client *smtp.Client) error {
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err := client.StartTLS(m.tlsClientConfig()); err != nil {
-			return &MailerError{Message: "failed to start TLS with SMTP server", Err: err}
+			return smtpError(KindTLS, "failed to start TLS with SMTP server", err)
 		}
 		return nil
 	}
 
 	if m.requireTLS {
-		return &MailerError{Message: "SMTP server does not support STARTTLS but RequireTLS is set"}
+		return &MailerError{Kind: KindTLSUnavailable, Message: "SMTP server does not support STARTTLS but RequireTLS is set"}
 	}
 	return nil
 }
@@ -253,7 +254,7 @@ func (m *MailerSMTP) dialTCP(ctx context.Context) (net.Conn, error) {
 		dialer := &net.Dialer{Timeout: m.dialTimeout}
 		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			return nil, &MailerError{Message: "failed to connect to SMTP server", Err: err}
+			return nil, smtpError(KindConnect, "failed to connect to SMTP server", err)
 		}
 		return conn, nil
 	}
@@ -265,12 +266,41 @@ func (m *MailerSMTP) dialTCP(ctx context.Context) (net.Conn, error) {
 
 	conn, err := m.dialContext(dialCtx, "tcp", addr)
 	if err != nil {
-		return nil, &MailerError{Message: "failed to connect to SMTP server", Err: err}
+		return nil, smtpError(KindConnect, "failed to connect to SMTP server", err)
 	}
 	if conn == nil {
-		return nil, &MailerError{Message: "failed to connect to SMTP server: DialContext returned no connection"}
+		return nil, &MailerError{Kind: KindConnect, Message: "failed to connect to SMTP server: DialContext returned no connection"}
 	}
 	return conn, nil
+}
+
+// smtpError builds the MailerError for a failed SMTP step: kind unless the
+// cause is a timeout or a canceled context, and the server's reply code when
+// it answered with an error.
+func smtpError(kind ErrorKind, message string, err error) *MailerError {
+	e := &MailerError{Kind: classify(kind, err), Message: message, Err: err}
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		e.SMTPCode = reply.Code
+	}
+	return e
+}
+
+// authError builds the MailerError for a failed AUTH. smtp.PlainAuth refuses,
+// without sending anything, to put credentials on an unencrypted connection to
+// a host other than localhost; that is a TLS problem, not rejected
+// credentials, so it is KindTLSUnavailable.
+func authError(client *smtp.Client, host string, err error) *MailerError {
+	e := smtpError(KindAuth, "failed to authenticate with SMTP server", err)
+	if _, isTLS := client.TLSConnectionState(); e.Kind == KindAuth && e.SMTPCode == 0 && !isTLS && !isLocalhost(host) {
+		e.Kind = KindTLSUnavailable
+	}
+	return e
+}
+
+// isLocalhost mirrors the hosts net/smtp's PlainAuth accepts without TLS.
+func isLocalhost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func (m *MailerSMTP) tlsClientConfig() *tls.Config {
@@ -324,7 +354,7 @@ func renderMessage(content MailContent, newBoundary func() string) ([]byte, erro
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	if err := mw.SetBoundary(boundary); err != nil {
-		return nil, &MailerError{Message: "invalid multipart boundary", Err: err}
+		return nil, &MailerError{Kind: KindInternal, Message: "invalid multipart boundary", Err: err}
 	}
 
 	for _, p := range parts {
@@ -360,7 +390,7 @@ func pickBoundary(newBoundary func() string, encodedParts ...string) (string, er
 		}
 	}
 
-	return "", &MailerError{Message: "failed to find a multipart boundary absent from the message body"}
+	return "", &MailerError{Kind: KindInternal, Message: "failed to find a multipart boundary absent from the message body"}
 }
 
 // randomBoundary returns a boundary that starts with "=_". Quoted-printable

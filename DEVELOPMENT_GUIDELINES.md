@@ -27,7 +27,9 @@ The package is intentionally flat (a library, not an application):
 - Keep the package **dependency-free** — standard library only.
 - Every exported identifier has a doc comment starting with its name.
 - Return typed errors (`*MailerError`, `*MailQueueError`) and wrap causes with
-  the `Err` field so `errors.Is`/`errors.As` work.
+  the `Err` field so `errors.Is`/`errors.As` work. Every `*MailerError` sets a
+  `Kind` (an existing `ErrorKind`, or a new one documented in `mailer.go`, the
+  README and the CHANGELOG); kinds are a public contract, so never rename one.
 - Log through `log/slog` at appropriate levels; never log credentials or message bodies.
 - Public API changes are additive where possible. `MailContent` stays immutable —
   add accessors rather than exported fields.

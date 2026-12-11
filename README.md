@@ -50,7 +50,7 @@ flowchart LR
 - **Custom headers** — `WithHeader` adds fields such as the RFC 8058 one-click unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and Yahoo require for bulk mail. Names and values are validated, and the headers the library sets or that would add a recipient are refused.
 - **Reply-To** — `WithReplyTo(name, address)` sets where replies go. The address is validated like the sender's, and a non-ASCII name is RFC 2047 encoded.
 - **HTML with a plain-text alternative** — `WithTextBody` adds a text part beside an HTML body; SMTP sends `multipart/alternative` (UTF-8, quoted-printable) and Mailgun sends its `text` and `html` fields.
-- **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`).
+- **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`): every `*MailerError` has a `Kind` (connect, TLS, auth, sender or recipient refused, HTTP status, timeout, …) plus the SMTP reply code or HTTP status.
 - **Zero third-party dependencies** — standard library only.
 
 ## Requirements
@@ -283,6 +283,48 @@ flowchart TD
     T -- no --> S["single part<br/>Content-Type: text/plain or text/html<br/>(unchanged from v1.1.0)"]
     T -- yes --> M["multipart/alternative<br/>1. text/plain (quoted-printable)<br/>2. text/html (quoted-printable)"]
 ```
+
+## Typed errors
+
+Every `*MailerError` the library returns carries a `Kind`, so a caller can tell an operator *why* a send failed, in its own words, without parsing the message (which can quote addresses or the provider's reply):
+
+```go
+err := backend.Send(ctx, content)
+switch mailer.KindOf(err) {
+case mailer.KindAuth:
+	// "The SMTP server rejected the username or password."
+case mailer.KindTLS, mailer.KindTLSUnavailable:
+	// "Could not set up an encrypted connection."
+case mailer.KindRecipientRefused:
+	var mErr *mailer.MailerError
+	if errors.As(err, &mErr) && mErr.SMTPCode >= 400 && mErr.SMTPCode < 500 {
+		// temporary: try again later
+	}
+case mailer.KindHTTPStatus:
+	// mErr.StatusCode holds Mailgun's status.
+}
+
+if errors.Is(err, mailer.KindTimeout) { /* ... */ }
+```
+
+| Kind | When | Extra field |
+| ---- | ---- | ----------- |
+| `KindInvalidContent` | `Build()` rejected the message. | — |
+| `KindInvalidConfig` | `NewMailerSMTP` / `NewMailerMailgun` rejected the configuration. | — |
+| `KindConnect` | The dial failed or was refused (also by a `DialContext` hook), the SMTP greeting refused the session, or the HTTP request could not reach Mailgun. | `SMTPCode` for a greeting refusal |
+| `KindTLS` | The TLS handshake failed (implicit TLS or STARTTLS), for example an unverifiable certificate. | — |
+| `KindTLSUnavailable` | `RequireTLS` is set and the server does not offer STARTTLS, or credentials were not sent because the connection to a remote server is not encrypted. | — |
+| `KindAuth` | The server refused SMTP authentication: `SMTPCode` 535 is rejected credentials, 502/503/504 that it does not accept AUTH or the mechanism. | `SMTPCode` |
+| `KindSenderRefused` | The server refused `MAIL FROM`. | `SMTPCode` |
+| `KindRecipientRefused` | The server refused `RCPT TO`. | `SMTPCode` |
+| `KindMessageRefused` | The server refused `DATA` or the message itself. | `SMTPCode` |
+| `KindProtocol` | Another SMTP exchange failed: `EHLO`/`HELO`, or `QUIT` after the message was accepted. | `SMTPCode` |
+| `KindHTTPStatus` | Mailgun answered with a non-2xx status. | `StatusCode` |
+| `KindTimeout` | A deadline passed: the context's, `DialTimeout`, or the HTTP client's timeout. | — |
+| `KindCanceled` | The context was canceled while sending. | — |
+| `KindInternal` | A failure inside the library that no input should cause. | — |
+
+`KindOf` also classifies the bare `context.Canceled` / `context.DeadlineExceeded` that `Send` returns when the context is already done before it starts. The kinds are stable strings, safe to log and store; new kinds may be added in minor releases, so keep a `default` case. `Message` and `Err` are unchanged.
 
 ## Custom transports
 

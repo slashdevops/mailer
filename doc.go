@@ -31,7 +31,10 @@ Key features:
     sender address, with a non-ASCII display name RFC 2047 encoded.
   - An optional plain-text alternative to an HTML body
     (MailContentBuilder.WithTextBody), sent as multipart/alternative over SMTP.
-  - Structured logging (log/slog) and typed, wrappable errors.
+  - Structured logging (log/slog) and typed, wrappable errors: every
+    MailerError has an ErrorKind (KindConnect, KindTLS, KindAuth,
+    KindRecipientRefused, KindHTTPStatus, KindTimeout, ...), readable with
+    errors.Is, errors.As or KindOf, plus the SMTP reply code or HTTP status.
 
 Typical usage:
 

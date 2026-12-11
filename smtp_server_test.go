@@ -33,6 +33,11 @@ type fakeSMTPServer struct {
 	offerTLS  bool // advertise STARTTLS
 	offerAuth bool // advertise AUTH PLAIN
 	implicit  bool // serve TLS immediately (SMTPS)
+	// reject maps a command (upper case, such as "MAIL" or "AUTH") to the
+	// error reply the server answers it with instead of accepting it. The key
+	// "GREETING" replaces the 220 greeting and "." the reply to the end of
+	// the message data.
+	reject map[string]string
 
 	received chan receivedMail
 }
@@ -53,6 +58,7 @@ func newFakeSMTPServer(t *testing.T, opts fakeSMTPServer) *fakeSMTPServer {
 		offerTLS:  opts.offerTLS,
 		offerAuth: opts.offerAuth,
 		implicit:  opts.implicit,
+		reject:    opts.reject,
 		received:  make(chan receivedMail, 8),
 	}
 
@@ -102,6 +108,10 @@ func (s *fakeSMTPServer) handle(conn net.Conn) {
 	var rec receivedMail
 	rec.usedTLS = usedTLS
 
+	if reply, ok := s.reject["GREETING"]; ok {
+		write(reply)
+		return
+	}
 	write("220 fake ESMTP ready")
 
 	for {
@@ -111,6 +121,11 @@ func (s *fakeSMTPServer) handle(conn net.Conn) {
 		}
 		line = strings.TrimRight(line, "\r\n")
 		cmd := strings.ToUpper(line)
+
+		if verb, _, _ := strings.Cut(cmd, " "); s.reject[verb] != "" {
+			write(s.reject[verb])
+			continue
+		}
 
 		switch {
 		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
@@ -166,6 +181,10 @@ func (s *fakeSMTPServer) handle(conn net.Conn) {
 				body.WriteString(strings.TrimPrefix(dl, "."))
 			}
 			rec.data = body.String()
+			if reply, ok := s.reject["."]; ok {
+				write(reply)
+				continue
+			}
 			write("250 2.0.0 OK: queued")
 
 		case strings.HasPrefix(cmd, "QUIT"):

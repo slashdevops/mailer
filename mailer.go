@@ -2,7 +2,9 @@ package mailer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/mail"
 	"strings"
 )
@@ -73,11 +75,107 @@ func (m MimeType) IsValid() bool {
 	return m == MimeTypeTextPlain || m == MimeTypeTextHTML
 }
 
+// ErrorKind classifies a MailerError so callers can react to a failure, or
+// explain it in their own words, without parsing the message, which can quote
+// addresses or a provider's reply. The values are stable strings, safe to log
+// and to store.
+//
+// An ErrorKind is also an error value, so errors.Is matches a MailerError of
+// that kind:
+//
+//	if errors.Is(err, mailer.KindAuth) { ... }
+//
+// KindOf returns the kind of any error a transport returns, including the bare
+// context errors Send returns when the context is already done.
+type ErrorKind string
+
+// The kinds of MailerError. New kinds may be added in minor releases, so a
+// switch over them should have a default case.
+const (
+	// KindUnknown is the zero value: an error not produced by this package, or
+	// a MailerError built without a Kind.
+	KindUnknown ErrorKind = ""
+	// KindInvalidContent is a MailContentBuilder.Build validation failure.
+	KindInvalidContent ErrorKind = "invalid_content"
+	// KindInvalidConfig is a transport configuration rejected by its
+	// constructor (NewMailerSMTP, NewMailerMailgun).
+	KindInvalidConfig ErrorKind = "invalid_config"
+	// KindConnect is a failure to open the connection: the dial failed or was
+	// refused (also by a DialContext hook), the server refused the session in
+	// its greeting, or an HTTP request could not reach the provider.
+	KindConnect ErrorKind = "connect"
+	// KindTLS is a failed TLS handshake, implicit or after STARTTLS, such as a
+	// certificate that does not verify.
+	KindTLS ErrorKind = "tls"
+	// KindTLSUnavailable is a server that does not offer STARTTLS while
+	// MailerSMTPConf.RequireTLS is set, or credentials that were not sent
+	// because the connection to a remote server is not encrypted.
+	KindTLSUnavailable ErrorKind = "tls_unavailable"
+	// KindAuth is SMTP authentication the server refused. MailerError.SMTPCode
+	// tells why: 535 is rejected credentials, while 502, 503 or 504 mean the
+	// server does not accept AUTH or the mechanism.
+	KindAuth ErrorKind = "auth"
+	// KindSenderRefused is an SMTP server refusing the sender (MAIL FROM).
+	KindSenderRefused ErrorKind = "sender_refused"
+	// KindRecipientRefused is an SMTP server refusing the recipient (RCPT TO).
+	KindRecipientRefused ErrorKind = "recipient_refused"
+	// KindMessageRefused is an SMTP server refusing or failing the message
+	// transfer (DATA, the message itself, or its final acknowledgement).
+	KindMessageRefused ErrorKind = "message_refused"
+	// KindProtocol is any other SMTP exchange that failed: EHLO/HELO, or QUIT
+	// after the server accepted the message.
+	KindProtocol ErrorKind = "protocol"
+	// KindHTTPStatus is an HTTP API answering with a non-2xx status;
+	// MailerError.StatusCode holds it.
+	KindHTTPStatus ErrorKind = "http_status"
+	// KindTimeout is a deadline that passed: the context's, DialTimeout, or
+	// the HTTP client's timeout.
+	KindTimeout ErrorKind = "timeout"
+	// KindCanceled is a context canceled while sending.
+	KindCanceled ErrorKind = "canceled"
+	// KindInternal is a failure inside the package that no input should cause,
+	// such as no usable multipart boundary.
+	KindInternal ErrorKind = "internal"
+)
+
+// Error returns the kind as a string, which makes an ErrorKind usable as an
+// errors.Is target.
+func (k ErrorKind) Error() string { return string(k) }
+
+// String returns the kind as a string.
+func (k ErrorKind) String() string { return string(k) }
+
+// KindOf returns the kind of err: the Kind of the first MailerError in its
+// chain, KindCanceled or KindTimeout for a bare context error, and KindUnknown
+// otherwise.
+func KindOf(err error) ErrorKind {
+	var mailerErr *MailerError
+	switch {
+	case errors.As(err, &mailerErr) && mailerErr.Kind != KindUnknown:
+		return mailerErr.Kind
+	case errors.Is(err, context.Canceled):
+		return KindCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return KindTimeout
+	default:
+		return KindUnknown
+	}
+}
+
 // MailerError is a validation or transport error produced by the package.
 type MailerError struct {
 	Message string
 	// Err is the wrapped underlying error, if any. It enables errors.Is/As.
 	Err error
+	// Kind classifies the failure. Every MailerError the package returns has
+	// one; see ErrorKind.
+	Kind ErrorKind
+	// StatusCode is the HTTP status of a KindHTTPStatus error, and 0 otherwise.
+	StatusCode int
+	// SMTPCode is the reply code when an SMTP server answered a command with
+	// an error (such as 535 or 550), and 0 otherwise. A 4xx code is temporary
+	// and a 5xx code permanent (RFC 5321 section 4.2.1).
+	SMTPCode int
 }
 
 // Error implements the error interface for MailerError.
@@ -90,6 +188,29 @@ func (e *MailerError) Error() string {
 
 // Unwrap exposes the wrapped error for errors.Is/errors.As.
 func (e *MailerError) Unwrap() error { return e.Err }
+
+// Is reports whether target is the ErrorKind of e, so errors.Is(err, KindAuth)
+// matches an authentication failure anywhere in err's chain.
+func (e *MailerError) Is(target error) bool {
+	kind, ok := target.(ErrorKind)
+	return ok && kind != KindUnknown && kind == e.Kind
+}
+
+// classify returns KindCanceled or KindTimeout when err is a canceled context
+// or a timeout, and kind otherwise.
+func classify(kind ErrorKind, err error) ErrorKind {
+	if errors.Is(err, context.Canceled) {
+		return KindCanceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return KindTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return KindTimeout
+	}
+	return kind
+}
 
 // Header is a custom header field carried by a MailContent, such as
 // List-Unsubscribe. Add one with MailContentBuilder.WithHeader and read them
@@ -311,7 +432,7 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 		return MailContent{}, err
 	}
 	if _, err := mail.ParseAddress(c.fromAddress); err != nil {
-		return MailContent{}, &MailerError{Message: "fromAddress must be a valid email address", Err: err}
+		return MailContent{}, &MailerError{Kind: KindInvalidContent, Message: "fromAddress must be a valid email address", Err: err}
 	}
 
 	if err := validateLength("toName", c.toName, ValidMinToNameLength, ValidMaxToNameLength); err != nil {
@@ -325,7 +446,7 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 		return MailContent{}, err
 	}
 	if _, err := mail.ParseAddress(c.toAddress); err != nil {
-		return MailContent{}, &MailerError{Message: "toAddress must be a valid email address", Err: err}
+		return MailContent{}, &MailerError{Kind: KindInvalidContent, Message: "toAddress must be a valid email address", Err: err}
 	}
 
 	if err := validateReplyTo(c.replyToName, c.replyToAddress); err != nil {
@@ -333,7 +454,7 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 	}
 
 	if !c.mimeType.IsValid() {
-		return MailContent{}, &MailerError{Message: fmt.Sprintf("mimeType must be one of the following: %s", ValidMimeType)}
+		return MailContent{}, &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("mimeType must be one of the following: %s", ValidMimeType)}
 	}
 
 	if err := validateLength("subject", c.subject, ValidMinSubjectLength, ValidMaxSubjectLength); err != nil {
@@ -349,7 +470,7 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 
 	if c.textBody != "" {
 		if c.mimeType != MimeTypeTextHTML {
-			return MailContent{}, &MailerError{Message: fmt.Sprintf("textBody requires mimeType %s", MimeTypeTextHTML)}
+			return MailContent{}, &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("textBody requires mimeType %s", MimeTypeTextHTML)}
 		}
 		if err := validateLength("textBody", c.textBody, ValidMinBodyLength, ValidMaxBodyLength); err != nil {
 			return MailContent{}, err
@@ -379,7 +500,7 @@ func validateReplyTo(name, address string) error {
 	}
 
 	if address == "" {
-		return &MailerError{Message: "replyToAddress is required when replyToName is set"}
+		return &MailerError{Kind: KindInvalidContent, Message: "replyToAddress is required when replyToName is set"}
 	}
 	if err := validateLength("replyToAddress", address, ValidMinReplyToAddressLength, ValidMaxReplyToAddressLength); err != nil {
 		return err
@@ -391,7 +512,7 @@ func validateReplyTo(name, address string) error {
 	// and must stay ASCII, as custom header values do.
 	for i := 0; i < len(address); i++ {
 		if c := address[i]; c < ' ' || c > '~' {
-			return &MailerError{Message: "replyToAddress must contain only printable ASCII characters"}
+			return &MailerError{Kind: KindInvalidContent, Message: "replyToAddress must contain only printable ASCII characters"}
 		}
 	}
 
@@ -399,10 +520,10 @@ func validateReplyTo(name, address string) error {
 	// has its own argument, so only a bare address is taken here.
 	parsed, err := mail.ParseAddress(address)
 	if err != nil {
-		return &MailerError{Message: "replyToAddress must be a valid email address", Err: err}
+		return &MailerError{Kind: KindInvalidContent, Message: "replyToAddress must be a valid email address", Err: err}
 	}
 	if parsed.Name != "" || parsed.Address != address {
-		return &MailerError{Message: "replyToAddress must be a bare email address, without a display name or angle brackets"}
+		return &MailerError{Kind: KindInvalidContent, Message: "replyToAddress must be a bare email address, without a display name or angle brackets"}
 	}
 
 	return nil
@@ -424,7 +545,7 @@ func formatReplyTo(c MailContent) string {
 // terminated "Name: value" lines.
 func encodeHeaders(headers []Header) (string, error) {
 	if len(headers) > ValidMaxHeaders {
-		return "", &MailerError{Message: fmt.Sprintf("at most %d custom headers are allowed", ValidMaxHeaders)}
+		return "", &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("at most %d custom headers are allowed", ValidMaxHeaders)}
 	}
 
 	var b strings.Builder
@@ -436,7 +557,7 @@ func encodeHeaders(headers []Header) (string, error) {
 
 		key := strings.ToLower(h.Name)
 		if _, dup := seen[key]; dup {
-			return "", &MailerError{Message: fmt.Sprintf("header %q is set more than once", h.Name)}
+			return "", &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("header %q is set more than once", h.Name)}
 		}
 		seen[key] = struct{}{}
 
@@ -456,12 +577,12 @@ func validateHeader(h Header) error {
 	// which also excludes space and control characters.
 	for i := 0; i < len(h.Name); i++ {
 		if c := h.Name[i]; c < '!' || c > '~' || c == ':' {
-			return &MailerError{Message: fmt.Sprintf("header name %q must be printable ASCII without spaces or colons", h.Name)}
+			return &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("header name %q must be printable ASCII without spaces or colons", h.Name)}
 		}
 	}
 
 	if isReservedHeader(h.Name) {
-		return &MailerError{Message: fmt.Sprintf("header %q is set by the mailer and cannot be overridden", h.Name)}
+		return &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("header %q is set by the mailer and cannot be overridden", h.Name)}
 	}
 
 	field := fmt.Sprintf("header %q value", h.Name)
@@ -475,7 +596,7 @@ func validateHeader(h Header) error {
 	// Raw 8-bit bytes are not valid in a header; tab and printable ASCII are.
 	for i := 0; i < len(h.Value); i++ {
 		if c := h.Value[i]; c != '\t' && (c < ' ' || c > '~') {
-			return &MailerError{Message: fmt.Sprintf("%s must contain only printable ASCII characters", field)}
+			return &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("%s must contain only printable ASCII characters", field)}
 		}
 	}
 
@@ -497,7 +618,7 @@ func isReservedHeader(name string) bool {
 
 func validateLength(field, value string, minLen, maxLen int) error {
 	if len(value) < minLen || len(value) > maxLen {
-		return &MailerError{Message: fmt.Sprintf("%s must be between %d and %d characters", field, minLen, maxLen)}
+		return &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("%s must be between %d and %d characters", field, minLen, maxLen)}
 	}
 	return nil
 }
@@ -506,7 +627,7 @@ func validateLength(field, value string, minLen, maxLen int) error {
 // headers, preventing SMTP header/command injection.
 func validateHeaderSafe(field, value string) error {
 	if strings.ContainsAny(value, "\r\n\x00") {
-		return &MailerError{Message: fmt.Sprintf("%s must not contain line breaks or null bytes", field)}
+		return &MailerError{Kind: KindInvalidContent, Message: fmt.Sprintf("%s must not contain line breaks or null bytes", field)}
 	}
 	return nil
 }

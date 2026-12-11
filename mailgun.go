@@ -67,8 +67,9 @@ type MailerMailgunConf struct {
 // fields are from, to, subject, and text or html -- chosen from the
 // MailContent MIME type, so an HTML template does not arrive as visible source.
 // An HTML message with a text alternative (MailContent.TextBody) sends both,
-// and Mailgun builds the multipart/alternative message. Each custom header
-// (MailContent.Headers) is an "h:<Name>" field. Authentication is HTTP basic
+// and Mailgun builds the multipart/alternative message. The Reply-To is the
+// "h:Reply-To" field and each custom header (MailContent.Headers) is an
+// "h:<Name>" field. Authentication is HTTP basic
 // with the literal username "api".
 type MailerMailgun struct {
 	apiURL string
@@ -87,27 +88,27 @@ var _ MailerService = (*MailerMailgun)(nil)
 // who cannot get in.
 func NewMailerMailgun(conf MailerMailgunConf) (*MailerMailgun, error) {
 	if strings.TrimSpace(conf.APIURL) == "" {
-		return nil, &MailerError{Message: "APIURL is required"}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: "APIURL is required"}
 	}
 
 	parsed, err := url.Parse(conf.APIURL)
 	if err != nil {
-		return nil, &MailerError{Message: fmt.Sprintf("APIURL %q is not a valid URL", conf.APIURL), Err: err}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("APIURL %q is not a valid URL", conf.APIURL), Err: err}
 	}
 
 	if parsed.Host == "" {
-		return nil, &MailerError{Message: fmt.Sprintf("APIURL %q must be absolute, with a scheme and host", conf.APIURL)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("APIURL %q must be absolute, with a scheme and host", conf.APIURL)}
 	}
 
 	if parsed.Scheme != "https" {
 		// The API key travels as a basic-auth header on every send, so plain
 		// HTTP puts a credential on the wire. A mail provider is on the public
 		// internet by definition; there is no private-network case to allow for.
-		return nil, &MailerError{Message: fmt.Sprintf("APIURL must use https, got %q", parsed.Scheme)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("APIURL must use https, got %q", parsed.Scheme)}
 	}
 
 	if l := len(conf.APIKey); l < ValidMinMailgunAPIKeyLength || l > ValidMaxMailgunAPIKeyLength {
-		return nil, &MailerError{Message: fmt.Sprintf("APIKey must be between %d and %d characters", ValidMinMailgunAPIKeyLength, ValidMaxMailgunAPIKeyLength)}
+		return nil, &MailerError{Kind: KindInvalidConfig, Message: fmt.Sprintf("APIKey must be between %d and %d characters", ValidMinMailgunAPIKeyLength, ValidMaxMailgunAPIKeyLength)}
 	}
 
 	client := conf.HTTPClient
@@ -143,13 +144,19 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 		form.Set("text", text)
 	}
 
+	// Build refuses Reply-To as a custom header, so this field is never sent
+	// twice.
+	if replyTo := formatReplyTo(content); replyTo != "" {
+		form.Set("h:Reply-To", replyTo)
+	}
+
 	for _, h := range content.Headers() {
 		form.Add("h:"+h.Name, h.Value)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.apiURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return &MailerError{Message: "failed to build the Mailgun request", Err: err}
+		return &MailerError{Kind: KindInternal, Message: "failed to build the Mailgun request", Err: err}
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -159,7 +166,7 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 	if err != nil {
 		// The URL is configuration and safe to name. The KEY never appears in an
 		// error: an error message is the one place guaranteed to reach a log.
-		return &MailerError{Message: fmt.Sprintf("failed to send the message to %s", m.apiURL), Err: err}
+		return &MailerError{Kind: classify(KindConnect, err), Message: fmt.Sprintf("failed to send the message to %s", m.apiURL), Err: err}
 	}
 
 	defer func() { _ = resp.Body.Close() }()
@@ -169,9 +176,11 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxMailgunErrorBody))
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return &MailerError{Message: fmt.Sprintf(
-			"Mailgun returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)),
-		)}
+		return &MailerError{
+			Kind:       KindHTTPStatus,
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("Mailgun returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))),
+		}
 	}
 
 	return nil

@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reply-To: `MailContentBuilder.WithReplyTo(name, address)` and the
+  `MailContent.ReplyToName()` and `MailContent.ReplyToAddress()` accessors.
+  The name is optional. `Build` refuses CR/LF/NUL in either, a name longer
+  than `ValidMaxReplyToNameLength`, a name without an address, and an address
+  that is not a single bare, printable-ASCII RFC 5322 address of
+  `ValidMinReplyToAddressLength`–`ValidMaxReplyToAddressLength` characters.
+  SMTP writes `Reply-To` after `To`, with a quoted or RFC 2047 encoded name;
+  Mailgun sends the same value as the `h:Reply-To` field. `WithHeader` still
+  refuses `Reply-To`. A message without Reply-To renders byte for byte as in
+  v1.2.0, and `MailContent` stays comparable with `==`.
+- `ValidMinReplyToNameLength`, `ValidMaxReplyToNameLength`,
+  `ValidMinReplyToAddressLength` and `ValidMaxReplyToAddressLength` constants.
+- `MailerSMTPConf.DialContext`, an optional hook that opens the SMTP
+  transport's TCP connection instead of the default `net.Dialer`, for implicit
+  TLS and STARTTLS alike, with `DialTimeout` applied through its context. A
+  caller whose SMTP host comes from user input can refuse private and loopback
+  addresses with a `net.Dialer` `Control` function. `Send` wraps the hook's
+  error in a `*MailerError`. Nil keeps the previous behaviour.
+
+- Typed failures: `MailerError` gains `Kind ErrorKind`, `StatusCode int`
+  (Mailgun's HTTP status) and `SMTPCode int` (the SMTP reply code of a
+  refused command). Every `MailerError` the library returns has a kind:
+  `KindInvalidContent`, `KindInvalidConfig`, `KindConnect`, `KindTLS`,
+  `KindTLSUnavailable`, `KindAuth`, `KindSenderRefused`,
+  `KindRecipientRefused`, `KindMessageRefused`, `KindProtocol`,
+  `KindHTTPStatus`, `KindTimeout`, `KindCanceled` or `KindInternal`. An
+  `ErrorKind` is an `errors.Is` target (`errors.Is(err, mailer.KindAuth)`),
+  and `KindOf(err)` also classifies the bare context error `Send` returns
+  when the context is already done. `Message`, `Err`, the error text and the
+  returned error types are unchanged.
+
+### Fixed
+
+- The SMTP transport now joins host and port with `net.JoinHostPort`, so a
+  bare IPv6 literal `SMTPHost` (such as `2001:db8::1`) is dialed as
+  `[2001:db8::1]:587` instead of an unparsable address. A bracketed one
+  (`[2001:db8::1]`) dials as before.
+
+## [1.2.0] - 2026-12-10
+
+### Added
+
 - Custom headers: `MailContentBuilder.WithHeader(name, value)` and
   `MailContent.Headers() []Header`, for fields such as the RFC 8058 one-click
   unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and

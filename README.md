@@ -44,12 +44,13 @@ flowchart LR
 - **Back-pressure** — a bounded, buffered queue; `Enqueue` blocks (or fails on context cancellation) when full instead of growing unbounded.
 - **Graceful shutdown** — `Stop()` closes the queue, drains in-flight work, and waits for workers. Context cancellation stops workers immediately.
 - **Pluggable transports** — implement the small `MailerService` interface to send through any provider; `MailContent` exposes read accessors so external backends work.
-- **TLS-capable SMTP** — implicit TLS (SMTPS, port 465) and opportunistic/required STARTTLS, PLAIN auth, configurable dial timeout and EHLO name.
+- **TLS-capable SMTP** — implicit TLS (SMTPS, port 465) and opportunistic/required STARTTLS, PLAIN auth, configurable dial timeout and EHLO name, and an optional `DialContext` hook to control which addresses it connects to.
 - **Mailgun HTTP API** — `MailerMailgun` posts to the messages endpoint over HTTPS, which reaches providers from environments that block outbound SMTP ports and reports delivery failures synchronously instead of by bounce. Bring your own `*http.Client` to inherit an existing timeout and pool.
 - **Validated, injection-safe content** — a fluent `MailContentBuilder` validates addresses, MIME type, and lengths, and rejects CR/LF/NUL in header fields (SMTP header-injection protection).
 - **Custom headers** — `WithHeader` adds fields such as the RFC 8058 one-click unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and Yahoo require for bulk mail. Names and values are validated, and the headers the library sets or that would add a recipient are refused.
+- **Reply-To** — `WithReplyTo(name, address)` sets where replies go. The address is validated like the sender's, and a non-ASCII name is RFC 2047 encoded.
 - **HTML with a plain-text alternative** — `WithTextBody` adds a text part beside an HTML body; SMTP sends `multipart/alternative` (UTF-8, quoted-printable) and Mailgun sends its `text` and `html` fields.
-- **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`).
+- **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`): every `*MailerError` has a `Kind` (connect, TLS, auth, sender or recipient refused, HTTP status, timeout, …) plus the SMTP reply code or HTTP status.
 - **Zero third-party dependencies** — standard library only.
 
 ## Requirements
@@ -167,7 +168,8 @@ A complete, runnable program lives in [example/main.go](example/main.go).
 | `ImplicitTLS` | `false` (implied on 465) | TLS from the first byte (SMTPS). |
 | `RequireTLS` | `false` | Fail rather than send over an unencrypted link. |
 | `TLSConfig` | verify against `SMTPHost`, TLS 1.2+ | Custom `*tls.Config`. |
-| `DialTimeout` | `10s` | TCP connection timeout. |
+| `DialTimeout` | `10s` | TCP connection timeout, for the default dialer and `DialContext`. |
+| `DialContext` | `nil` (a `net.Dialer`) | Optional hook that opens the TCP connection, for implicit TLS and STARTTLS alike; for example a `net.Dialer` whose `Control` refuses private and loopback addresses. |
 | `LocalName` | `localhost` | Name announced in EHLO/HELO. |
 
 ## How a message flows
@@ -231,6 +233,27 @@ stateDiagram-v2
 - `Stop()` is idempotent and safe from multiple goroutines. It stops accepting work, closes the queue, and **drains queued messages** before returning.
 - Cancelling `Ctx` stops workers promptly **without** draining; use it for hard shutdown and `Stop()` for graceful shutdown.
 
+## Reply-To
+
+Send from a no-reply address and route replies to a mailbox someone reads:
+
+```go
+content, err := mailer.NewMailContentBuilder().
+	WithFromName("Example").
+	WithFromAddress("no-reply@example.com").
+	WithToName("Customer").
+	WithToAddress("customer@example.com").
+	WithReplyTo("Atención al Cliente", "support@example.com").
+	WithSubject("Your order").
+	WithBody("Thanks for your order.").
+	Build()
+```
+
+- The name is optional: `WithReplyTo("", "support@example.com")` sends a bare address. Leave `WithReplyTo` out for no Reply-To.
+- `Build` rejects a name with CR/LF/NUL or longer than `ValidMaxReplyToNameLength` (100), a name without an address, and an address that is not a single bare, printable-ASCII RFC 5322 address (`support@example.com`, not `Support <support@example.com>`) or not 3–254 characters long.
+- `MailerSMTP` writes `Reply-To` after `To`; a name with special characters is quoted and a non-ASCII name is RFC 2047 encoded (`Reply-To: =?utf-8?q?Atenci=C3=B3n_al_Cliente?= <support@example.com>`). `MailerMailgun` sends the same value as the `h:Reply-To` field. A message without Reply-To is rendered exactly as before.
+- Reply-To does not add a recipient, and `WithHeader("Reply-To", …)` stays refused, so there is one way to set it.
+
 ## Custom headers and a plain-text alternative
 
 Bulk and campaign mail should carry one-click unsubscribe headers (RFC 8058) and a plain-text part beside the HTML one:
@@ -252,7 +275,7 @@ content, err := mailer.NewMailContentBuilder().
 
 - `WithTextBody` requires `MimeTypeTextHTML`. With it, `MailerSMTP` sends `multipart/alternative`: the text part first, the HTML part last, both UTF-8 and quoted-printable, under a random boundary. Without it, the message is rendered exactly as before.
 - `MailerMailgun` sends the text as the `text` field beside `html`, and each custom header as an `h:<Name>` field.
-- `WithHeader` keeps the order headers are added. `Build` rejects a name that is not an RFC 5322 field name (printable ASCII, no space or colon), an empty value, a value with CR/LF/NUL or non-ASCII bytes, a name given twice in any letter case, more than `ValidMaxHeaders` headers, and the fields the library sets or that would add a recipient: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To`, `Sender`, `Return-Path`, and every `Content-*` and `Resent-*` field.
+- `WithHeader` keeps the order headers are added. `Build` rejects a name that is not an RFC 5322 field name (printable ASCII, no space or colon), an empty value, a value with CR/LF/NUL or non-ASCII bytes, a name given twice in any letter case, more than `ValidMaxHeaders` headers, and the fields the library sets or that would add a recipient: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To` (use `WithReplyTo`), `Sender`, `Return-Path`, and every `Content-*` and `Resent-*` field.
 
 ```mermaid
 flowchart TD
@@ -261,9 +284,51 @@ flowchart TD
     T -- yes --> M["multipart/alternative<br/>1. text/plain (quoted-printable)<br/>2. text/html (quoted-printable)"]
 ```
 
+## Typed errors
+
+Every `*MailerError` the library returns carries a `Kind`, so a caller can tell an operator *why* a send failed, in its own words, without parsing the message (which can quote addresses or the provider's reply):
+
+```go
+err := backend.Send(ctx, content)
+switch mailer.KindOf(err) {
+case mailer.KindAuth:
+	// "The SMTP server rejected the username or password."
+case mailer.KindTLS, mailer.KindTLSUnavailable:
+	// "Could not set up an encrypted connection."
+case mailer.KindRecipientRefused:
+	var mErr *mailer.MailerError
+	if errors.As(err, &mErr) && mErr.SMTPCode >= 400 && mErr.SMTPCode < 500 {
+		// temporary: try again later
+	}
+case mailer.KindHTTPStatus:
+	// mErr.StatusCode holds Mailgun's status.
+}
+
+if errors.Is(err, mailer.KindTimeout) { /* ... */ }
+```
+
+| Kind | When | Extra field |
+| ---- | ---- | ----------- |
+| `KindInvalidContent` | `Build()` rejected the message. | — |
+| `KindInvalidConfig` | `NewMailerSMTP` / `NewMailerMailgun` rejected the configuration. | — |
+| `KindConnect` | The dial failed or was refused (also by a `DialContext` hook), the SMTP greeting refused the session, or the HTTP request could not reach Mailgun. | `SMTPCode` for a greeting refusal |
+| `KindTLS` | The TLS handshake failed (implicit TLS or STARTTLS), for example an unverifiable certificate. | — |
+| `KindTLSUnavailable` | `RequireTLS` is set and the server does not offer STARTTLS, or credentials were not sent because the connection to a remote server is not encrypted. | — |
+| `KindAuth` | The server refused SMTP authentication: `SMTPCode` 535 is rejected credentials, 502/503/504 that it does not accept AUTH or the mechanism. | `SMTPCode` |
+| `KindSenderRefused` | The server refused `MAIL FROM`. | `SMTPCode` |
+| `KindRecipientRefused` | The server refused `RCPT TO`. | `SMTPCode` |
+| `KindMessageRefused` | The server refused `DATA` or the message itself. | `SMTPCode` |
+| `KindProtocol` | Another SMTP exchange failed: `EHLO`/`HELO`, or `QUIT` after the message was accepted. | `SMTPCode` |
+| `KindHTTPStatus` | Mailgun answered with a non-2xx status. | `StatusCode` |
+| `KindTimeout` | A deadline passed: the context's, `DialTimeout`, or the HTTP client's timeout. | — |
+| `KindCanceled` | The context was canceled while sending. | — |
+| `KindInternal` | A failure inside the library that no input should cause. | — |
+
+`KindOf` also classifies the bare `context.Canceled` / `context.DeadlineExceeded` that `Send` returns when the context is already done before it starts. The kinds are stable strings, safe to log and store; new kinds may be added in minor releases, so keep a `default` case. `Message` and `Err` are unchanged.
+
 ## Custom transports
 
-`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `MimeType()`, `Subject()`, `Body()`, `TextBody()`, `Headers()`), so any backend can implement `MailerService`:
+`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `ReplyToName()`, `ReplyToAddress()`, `MimeType()`, `Subject()`, `Body()`, `TextBody()`, `Headers()`), so any backend can implement `MailerService`:
 
 ```go
 type ConsoleMailer struct{}

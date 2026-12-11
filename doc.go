@@ -19,15 +19,22 @@ Key features:
     environments where outbound SMTP ports are blocked and for synchronous
     delivery errors.
   - SMTP transport with implicit TLS (SMTPS), opportunistic/required STARTTLS,
-    PLAIN auth, and a configurable dial timeout and EHLO name.
+    PLAIN auth, a configurable dial timeout and EHLO name, and an optional
+    DialContext hook that opens every connection (for example, to refuse
+    private and loopback addresses).
   - Validated, injection-safe message construction via MailContentBuilder
     (CR/LF/NUL are rejected in header fields).
   - Custom headers (MailContentBuilder.WithHeader), such as the RFC 8058
     one-click unsubscribe pair, validated so they cannot override a field the
     package sets or add a recipient.
+  - An optional Reply-To (MailContentBuilder.WithReplyTo), validated like the
+    sender address, with a non-ASCII display name RFC 2047 encoded.
   - An optional plain-text alternative to an HTML body
     (MailContentBuilder.WithTextBody), sent as multipart/alternative over SMTP.
-  - Structured logging (log/slog) and typed, wrappable errors.
+  - Structured logging (log/slog) and typed, wrappable errors: every
+    MailerError has an ErrorKind (KindConnect, KindTLS, KindAuth,
+    KindRecipientRefused, KindHTTPStatus, KindTimeout, ...), readable with
+    errors.Is, errors.As or KindOf, plus the SMTP reply code or HTTP status.
 
 Typical usage:
 

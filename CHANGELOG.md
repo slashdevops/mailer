@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v1.2.0, and `MailContent` stays comparable with `==`.
 - `ValidMinReplyToNameLength`, `ValidMaxReplyToNameLength`,
   `ValidMinReplyToAddressLength` and `ValidMaxReplyToAddressLength` constants.
+- `MailerSMTPConf.DialContext`, an optional hook that opens the SMTP
+  transport's TCP connection instead of the default `net.Dialer`, for implicit
+  TLS and STARTTLS alike, with `DialTimeout` applied through its context. A
+  caller whose SMTP host comes from user input can refuse private and loopback
+  addresses with a `net.Dialer` `Control` function. `Send` wraps the hook's
+  error in a `*MailerError`. Nil keeps the previous behaviour.
+
+### Fixed
+
+- The SMTP transport now joins host and port with `net.JoinHostPort`, so a
+  bare IPv6 literal `SMTPHost` (such as `2001:db8::1`) is dialed as
+  `[2001:db8::1]:587` instead of an unparsable address. A bracketed one
+  (`[2001:db8::1]`) dials as before.
 
 ## [1.2.0] - 2026-12-10
 

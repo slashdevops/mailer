@@ -19,7 +19,9 @@ Key features:
     environments where outbound SMTP ports are blocked and for synchronous
     delivery errors.
   - SMTP transport with implicit TLS (SMTPS), opportunistic/required STARTTLS,
-    PLAIN auth, and a configurable dial timeout and EHLO name.
+    PLAIN auth, a configurable dial timeout and EHLO name, and an optional
+    DialContext hook that opens every connection (for example, to refuse
+    private and loopback addresses).
   - Validated, injection-safe message construction via MailContentBuilder
     (CR/LF/NUL are rejected in header fields).
   - Custom headers (MailContentBuilder.WithHeader), such as the RFC 8058

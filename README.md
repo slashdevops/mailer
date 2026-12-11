@@ -44,7 +44,7 @@ flowchart LR
 - **Back-pressure** — a bounded, buffered queue; `Enqueue` blocks (or fails on context cancellation) when full instead of growing unbounded.
 - **Graceful shutdown** — `Stop()` closes the queue, drains in-flight work, and waits for workers. Context cancellation stops workers immediately.
 - **Pluggable transports** — implement the small `MailerService` interface to send through any provider; `MailContent` exposes read accessors so external backends work.
-- **TLS-capable SMTP** — implicit TLS (SMTPS, port 465) and opportunistic/required STARTTLS, PLAIN auth, configurable dial timeout and EHLO name.
+- **TLS-capable SMTP** — implicit TLS (SMTPS, port 465) and opportunistic/required STARTTLS, PLAIN auth, configurable dial timeout and EHLO name, and an optional `DialContext` hook to control which addresses it connects to.
 - **Mailgun HTTP API** — `MailerMailgun` posts to the messages endpoint over HTTPS, which reaches providers from environments that block outbound SMTP ports and reports delivery failures synchronously instead of by bounce. Bring your own `*http.Client` to inherit an existing timeout and pool.
 - **Validated, injection-safe content** — a fluent `MailContentBuilder` validates addresses, MIME type, and lengths, and rejects CR/LF/NUL in header fields (SMTP header-injection protection).
 - **Custom headers** — `WithHeader` adds fields such as the RFC 8058 one-click unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and Yahoo require for bulk mail. Names and values are validated, and the headers the library sets or that would add a recipient are refused.
@@ -168,7 +168,8 @@ A complete, runnable program lives in [example/main.go](example/main.go).
 | `ImplicitTLS` | `false` (implied on 465) | TLS from the first byte (SMTPS). |
 | `RequireTLS` | `false` | Fail rather than send over an unencrypted link. |
 | `TLSConfig` | verify against `SMTPHost`, TLS 1.2+ | Custom `*tls.Config`. |
-| `DialTimeout` | `10s` | TCP connection timeout. |
+| `DialTimeout` | `10s` | TCP connection timeout, for the default dialer and `DialContext`. |
+| `DialContext` | `nil` (a `net.Dialer`) | Optional hook that opens the TCP connection, for implicit TLS and STARTTLS alike; for example a `net.Dialer` whose `Control` refuses private and loopback addresses. |
 | `LocalName` | `localhost` | Name announced in EHLO/HELO. |
 
 ## How a message flows

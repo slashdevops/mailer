@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/smtp"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -55,8 +56,18 @@ type MailerSMTPConf struct {
 	Username string
 	Password string
 
-	// DialTimeout bounds the TCP connection setup. Defaults to DefaultSMTPDialTimeout.
+	// DialTimeout bounds the TCP connection setup, with the default dialer or
+	// DialContext. Defaults to DefaultSMTPDialTimeout.
 	DialTimeout time.Duration
+	// DialContext, when set, opens the TCP connection instead of the default
+	// net.Dialer. It receives network "tcp" and address "SMTPHost:SMTPPort",
+	// and a context bounded by DialTimeout. Every connection goes through it:
+	// implicit TLS runs its handshake on the returned connection and STARTTLS
+	// upgrades it, and the TLS server name stays SMTPHost. Use it to refuse
+	// private or loopback addresses (a net.Dialer with a Control function), to
+	// go through a proxy, or to dial in tests. Optional: nil keeps the default
+	// dialer.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	// LocalName is the name announced in the EHLO/HELO command. Defaults to
 	// DefaultSMTPLocalName.
 	LocalName string
@@ -75,6 +86,7 @@ type MailerSMTP struct {
 	username    string
 	password    string
 	dialTimeout time.Duration
+	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	localName   string
 	requireTLS  bool
 	implicitTLS bool
@@ -115,6 +127,7 @@ func NewMailerSMTP(conf MailerSMTPConf) (*MailerSMTP, error) {
 		username:    conf.Username,
 		password:    conf.Password,
 		dialTimeout: dialTimeout,
+		dialContext: conf.DialContext,
 		localName:   localName,
 		requireTLS:  conf.RequireTLS,
 		implicitTLS: conf.ImplicitTLS || conf.SMTPPort == implicitTLSPort,
@@ -182,12 +195,9 @@ func (m *MailerSMTP) Send(ctx context.Context, content MailContent) error {
 // dial establishes the transport connection and wraps it in an smtp.Client,
 // using implicit TLS on port 465 and a plain TCP connection otherwise.
 func (m *MailerSMTP) dial(ctx context.Context) (*smtp.Client, error) {
-	addr := fmt.Sprintf("%s:%d", m.smtpHost, m.smtpPort)
-	dialer := &net.Dialer{Timeout: m.dialTimeout}
-
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	conn, err := m.dialTCP(ctx)
 	if err != nil {
-		return nil, &MailerError{Message: "failed to connect to SMTP server", Err: err}
+		return nil, err
 	}
 
 	if m.implicitTLS {
@@ -226,6 +236,41 @@ func (m *MailerSMTP) maybeStartTLS(client *smtp.Client) error {
 		return &MailerError{Message: "SMTP server does not support STARTTLS but RequireTLS is set"}
 	}
 	return nil
+}
+
+// dialTCP opens the TCP connection with DialContext when one is configured and
+// with a net.Dialer otherwise, bounded by the dial timeout in both cases.
+func (m *MailerSMTP) dialTCP(ctx context.Context) (net.Conn, error) {
+	// JoinHostPort adds brackets to an IPv6 literal; strip the ones a caller
+	// may already have written ("[2001:db8::1]"), which dialed before too.
+	host := m.smtpHost
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(m.smtpPort))
+
+	if m.dialContext == nil {
+		dialer := &net.Dialer{Timeout: m.dialTimeout}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, &MailerError{Message: "failed to connect to SMTP server", Err: err}
+		}
+		return conn, nil
+	}
+
+	// As with net.Dialer, the timeout covers connecting only; a connection
+	// already established is not affected when dialCtx ends.
+	dialCtx, cancel := context.WithTimeout(ctx, m.dialTimeout)
+	defer cancel()
+
+	conn, err := m.dialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		return nil, &MailerError{Message: "failed to connect to SMTP server", Err: err}
+	}
+	if conn == nil {
+		return nil, &MailerError{Message: "failed to connect to SMTP server: DialContext returned no connection"}
+	}
+	return conn, nil
 }
 
 func (m *MailerSMTP) tlsClientConfig() *tls.Config {

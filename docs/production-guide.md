@@ -127,7 +127,7 @@ Set `Timeout` to bound each `Send`. Every delivery then runs with a context deri
 
 ```mermaid
 flowchart TD
-    START(["Send()"]) --> DIAL["TCP dial (DialTimeout)"]
+    START(["Send()"]) --> DIAL["TCP dial: DialContext or net.Dialer<br/>(DialTimeout)"]
     DIAL --> IMP{"ImplicitTLS<br/>or port 465?"}
     IMP -- yes --> TLS["TLS handshake now"]
     IMP -- no --> EHLO
@@ -153,6 +153,7 @@ Recommendations:
 - Load credentials from environment variables or a secrets manager, never source control.
 - Provide a custom `TLSConfig` only when you need pinning or a specific `MinVersion`; the default verifies the server against `SMTPHost` and requires TLS 1.2+.
 - Tune `DialTimeout` to match your SLA and set `LocalName` if your provider validates the EHLO name.
+- When the SMTP host comes from user input (an admin console, a tenant setting), set `DialContext` to a dialer that refuses private, loopback and link-local addresses, so the host cannot be pointed at internal services. The hook opens every connection: implicit TLS shakes hands on the connection it returns and STARTTLS upgrades it, and certificates are still verified against `SMTPHost`. `DialTimeout` still applies through the hook's context.
 
 ```go
 backend, err := mailer.NewMailerSMTP(mailer.MailerSMTPConf{
@@ -165,6 +166,33 @@ backend, err := mailer.NewMailerSMTP(mailer.MailerSMTPConf{
 	LocalName:   "app-1.example.com",
 })
 ```
+
+Refusing internal addresses with a `net.Dialer` `Control` function, which runs after DNS resolution for each address dialed:
+
+```go
+safeDialer := &net.Dialer{
+	Control: func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			return fmt.Errorf("refusing to connect to %s", address)
+		}
+		return nil
+	},
+}
+
+backend, err := mailer.NewMailerSMTP(mailer.MailerSMTPConf{
+	SMTPHost:    hostFromConsole,
+	SMTPPort:    587,
+	RequireTLS:  true,
+	DialContext: safeDialer.DialContext,
+})
+```
+
+`Send` returns the refusal as a `*MailerError` ("failed to connect to SMTP server") that wraps the hook's error, so `errors.Is` finds it.
 
 ## 7. Content validation and injection safety
 

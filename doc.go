@@ -25,6 +25,8 @@ Key features:
   - Custom headers (MailContentBuilder.WithHeader), such as the RFC 8058
     one-click unsubscribe pair, validated so they cannot override a field the
     package sets or add a recipient.
+  - An optional Reply-To (MailContentBuilder.WithReplyTo), validated like the
+    sender address, with a non-ASCII display name RFC 2047 encoded.
   - An optional plain-text alternative to an HTML body
     (MailContentBuilder.WithTextBody), sent as multipart/alternative over SMTP.
   - Structured logging (log/slog) and typed, wrappable errors.

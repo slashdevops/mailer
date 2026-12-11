@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reply-To: `MailContentBuilder.WithReplyTo(name, address)` and the
+  `MailContent.ReplyToName()` and `MailContent.ReplyToAddress()` accessors.
+  The name is optional. `Build` refuses CR/LF/NUL in either, a name longer
+  than `ValidMaxReplyToNameLength`, a name without an address, and an address
+  that is not a single bare, printable-ASCII RFC 5322 address of
+  `ValidMinReplyToAddressLength`–`ValidMaxReplyToAddressLength` characters.
+  SMTP writes `Reply-To` after `To`, with a quoted or RFC 2047 encoded name;
+  Mailgun sends the same value as the `h:Reply-To` field. `WithHeader` still
+  refuses `Reply-To`. A message without Reply-To renders byte for byte as in
+  v1.2.0, and `MailContent` stays comparable with `==`.
+- `ValidMinReplyToNameLength`, `ValidMaxReplyToNameLength`,
+  `ValidMinReplyToAddressLength` and `ValidMaxReplyToAddressLength` constants.
+
+## [1.2.0] - 2026-12-10
+
+### Added
+
 - Custom headers: `MailContentBuilder.WithHeader(name, value)` and
   `MailContent.Headers() []Header`, for fields such as the RFC 8058 one-click
   unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and

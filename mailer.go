@@ -19,10 +19,16 @@ const (
 	ValidMaxToNameLength      = 100
 	ValidMinToAddressLength   = 3
 	ValidMaxToAddressLength   = 254
-	ValidMinSubjectLength     = 1
-	ValidMaxSubjectLength     = 255
-	ValidMinBodyLength        = 1
-	ValidMaxBodyLength        = 1 << 18 // 256 KiB, large enough for rich HTML bodies.
+	// ValidMinReplyToNameLength is 0 because the Reply-To display name is
+	// optional; an address alone is a complete Reply-To.
+	ValidMinReplyToNameLength    = 0
+	ValidMaxReplyToNameLength    = 100
+	ValidMinReplyToAddressLength = 3
+	ValidMaxReplyToAddressLength = 254
+	ValidMinSubjectLength        = 1
+	ValidMaxSubjectLength        = 255
+	ValidMinBodyLength           = 1
+	ValidMaxBodyLength           = 1 << 18 // 256 KiB, large enough for rich HTML bodies.
 
 	// ValidMaxHeaders caps how many custom headers one message may carry.
 	ValidMaxHeaders = 32
@@ -96,7 +102,8 @@ type Header struct {
 // reservedHeaders are the header fields the package writes itself or that
 // would change who receives the message. A custom header may not set them, in
 // any letter case. Every Content-* and Resent-* field is reserved as well (see
-// isReservedHeader).
+// isReservedHeader). Reply-To has its own validated option,
+// MailContentBuilder.WithReplyTo, so there is a single way to set it.
 var reservedHeaders = map[string]struct{}{
 	"from":         {},
 	"to":           {},
@@ -120,10 +127,14 @@ type MailContent struct {
 	fromAddress string
 	toName      string
 	toAddress   string
-	mimeType    MimeType
-	subject     string
-	body        string
-	textBody    string
+	// replyToName and replyToAddress are the optional Reply-To. Both are ""
+	// when the message has none.
+	replyToName    string
+	replyToAddress string
+	mimeType       MimeType
+	subject        string
+	body           string
+	textBody       string
 	// headers holds the custom headers rendered as "Name: value\r\n" lines.
 	// A string rather than a slice keeps MailContent comparable with ==, as
 	// it was before custom headers existed. Validation guarantees a name has
@@ -142,6 +153,13 @@ func (c MailContent) ToName() string { return c.toName }
 
 // ToAddress returns the recipient email address.
 func (c MailContent) ToAddress() string { return c.toAddress }
+
+// ReplyToName returns the Reply-To display name, or "" when there is none.
+func (c MailContent) ReplyToName() string { return c.replyToName }
+
+// ReplyToAddress returns the Reply-To email address, or "" when the message has
+// no Reply-To.
+func (c MailContent) ReplyToAddress() string { return c.replyToAddress }
 
 // MimeType returns the message MIME type.
 func (c MailContent) MimeType() MimeType { return c.mimeType }
@@ -211,6 +229,22 @@ func (b *MailContentBuilder) WithToAddress(address string) *MailContentBuilder {
 	return b
 }
 
+// WithReplyTo sets the Reply-To: the address replies go to instead of the
+// sender's. The name is optional; pass "" for a bare address. Call it with
+// both empty, or not at all, for a message without Reply-To.
+//
+// Build rejects a name with CR/LF/NUL or longer than ValidMaxReplyToNameLength,
+// a name without an address, and an address that is not a single bare,
+// printable-ASCII RFC 5322 address (such as "support@example.com", not
+// "Support <support@example.com>") or not between ValidMinReplyToAddressLength
+// and ValidMaxReplyToAddressLength characters. A non-ASCII name is sent RFC
+// 2047 encoded.
+func (b *MailContentBuilder) WithReplyTo(name, address string) *MailContentBuilder {
+	b.mailContent.replyToName = name
+	b.mailContent.replyToAddress = address
+	return b
+}
+
 // WithMimeType sets the MIME type.
 func (b *MailContentBuilder) WithMimeType(mimeType MimeType) *MailContentBuilder {
 	b.mailContent.mimeType = mimeType
@@ -254,7 +288,8 @@ func (b *MailContentBuilder) WithTextBody(text string) *MailContentBuilder {
 // ASCII, a name given twice (in any letter case), more than ValidMaxHeaders
 // headers, and the fields the package sets itself or that would add a
 // recipient: From, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version,
-// Reply-To, Sender, Return-Path and every Content-* and Resent-* field.
+// Reply-To, Sender, Return-Path and every Content-* and Resent-* field. Set
+// Reply-To with WithReplyTo.
 func (b *MailContentBuilder) WithHeader(name, value string) *MailContentBuilder {
 	b.headers = append(b.headers, Header{Name: name, Value: value})
 	return b
@@ -293,6 +328,10 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 		return MailContent{}, &MailerError{Message: "toAddress must be a valid email address", Err: err}
 	}
 
+	if err := validateReplyTo(c.replyToName, c.replyToAddress); err != nil {
+		return MailContent{}, err
+	}
+
 	if !c.mimeType.IsValid() {
 		return MailContent{}, &MailerError{Message: fmt.Sprintf("mimeType must be one of the following: %s", ValidMimeType)}
 	}
@@ -324,6 +363,61 @@ func (b *MailContentBuilder) Build() (MailContent, error) {
 	c.headers = headers
 
 	return c, nil
+}
+
+// validateReplyTo checks the optional Reply-To. Both empty means none.
+func validateReplyTo(name, address string) error {
+	if name == "" && address == "" {
+		return nil
+	}
+
+	if err := validateLength("replyToName", name, ValidMinReplyToNameLength, ValidMaxReplyToNameLength); err != nil {
+		return err
+	}
+	if err := validateHeaderSafe("replyToName", name); err != nil {
+		return err
+	}
+
+	if address == "" {
+		return &MailerError{Message: "replyToAddress is required when replyToName is set"}
+	}
+	if err := validateLength("replyToAddress", address, ValidMinReplyToAddressLength, ValidMaxReplyToAddressLength); err != nil {
+		return err
+	}
+	if err := validateHeaderSafe("replyToAddress", address); err != nil {
+		return err
+	}
+	// mail.ParseAddress accepts UTF-8 addresses, but the header is sent as is
+	// and must stay ASCII, as custom header values do.
+	for i := 0; i < len(address); i++ {
+		if c := address[i]; c < ' ' || c > '~' {
+			return &MailerError{Message: "replyToAddress must contain only printable ASCII characters"}
+		}
+	}
+
+	// ParseAddress also accepts "Name <addr>" and surrounding spaces; the name
+	// has its own argument, so only a bare address is taken here.
+	parsed, err := mail.ParseAddress(address)
+	if err != nil {
+		return &MailerError{Message: "replyToAddress must be a valid email address", Err: err}
+	}
+	if parsed.Name != "" || parsed.Address != address {
+		return &MailerError{Message: "replyToAddress must be a bare email address, without a display name or angle brackets"}
+	}
+
+	return nil
+}
+
+// formatReplyTo renders the Reply-To header value, or "" when the message has
+// none. The result is ASCII: a name with special characters is quoted and a
+// non-ASCII name is RFC 2047 encoded, so it is a valid header value for SMTP
+// and for Mailgun's raw "h:" fields alike.
+func formatReplyTo(c MailContent) string {
+	if c.replyToAddress == "" {
+		return ""
+	}
+
+	return (&mail.Address{Name: c.replyToName, Address: c.replyToAddress}).String()
 }
 
 // encodeHeaders validates the custom headers and renders them as CRLF

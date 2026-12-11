@@ -67,8 +67,9 @@ type MailerMailgunConf struct {
 // fields are from, to, subject, and text or html -- chosen from the
 // MailContent MIME type, so an HTML template does not arrive as visible source.
 // An HTML message with a text alternative (MailContent.TextBody) sends both,
-// and Mailgun builds the multipart/alternative message. Each custom header
-// (MailContent.Headers) is an "h:<Name>" field. Authentication is HTTP basic
+// and Mailgun builds the multipart/alternative message. The Reply-To is the
+// "h:Reply-To" field and each custom header (MailContent.Headers) is an
+// "h:<Name>" field. Authentication is HTTP basic
 // with the literal username "api".
 type MailerMailgun struct {
 	apiURL string
@@ -141,6 +142,12 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 	// Build guarantees a text alternative only accompanies an HTML body.
 	if text := content.TextBody(); text != "" {
 		form.Set("text", text)
+	}
+
+	// Build refuses Reply-To as a custom header, so this field is never sent
+	// twice.
+	if replyTo := formatReplyTo(content); replyTo != "" {
+		form.Set("h:Reply-To", replyTo)
 	}
 
 	for _, h := range content.Headers() {

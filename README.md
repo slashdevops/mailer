@@ -48,6 +48,7 @@ flowchart LR
 - **Mailgun HTTP API** — `MailerMailgun` posts to the messages endpoint over HTTPS, which reaches providers from environments that block outbound SMTP ports and reports delivery failures synchronously instead of by bounce. Bring your own `*http.Client` to inherit an existing timeout and pool.
 - **Validated, injection-safe content** — a fluent `MailContentBuilder` validates addresses, MIME type, and lengths, and rejects CR/LF/NUL in header fields (SMTP header-injection protection).
 - **Custom headers** — `WithHeader` adds fields such as the RFC 8058 one-click unsubscribe pair (`List-Unsubscribe`, `List-Unsubscribe-Post`) that Gmail and Yahoo require for bulk mail. Names and values are validated, and the headers the library sets or that would add a recipient are refused.
+- **Reply-To** — `WithReplyTo(name, address)` sets where replies go. The address is validated like the sender's, and a non-ASCII name is RFC 2047 encoded.
 - **HTML with a plain-text alternative** — `WithTextBody` adds a text part beside an HTML body; SMTP sends `multipart/alternative` (UTF-8, quoted-printable) and Mailgun sends its `text` and `html` fields.
 - **Observability** — structured `log/slog` logging and typed, wrappable errors (`errors.Is`/`errors.As`).
 - **Zero third-party dependencies** — standard library only.
@@ -231,6 +232,27 @@ stateDiagram-v2
 - `Stop()` is idempotent and safe from multiple goroutines. It stops accepting work, closes the queue, and **drains queued messages** before returning.
 - Cancelling `Ctx` stops workers promptly **without** draining; use it for hard shutdown and `Stop()` for graceful shutdown.
 
+## Reply-To
+
+Send from a no-reply address and route replies to a mailbox someone reads:
+
+```go
+content, err := mailer.NewMailContentBuilder().
+	WithFromName("Example").
+	WithFromAddress("no-reply@example.com").
+	WithToName("Customer").
+	WithToAddress("customer@example.com").
+	WithReplyTo("Atención al Cliente", "support@example.com").
+	WithSubject("Your order").
+	WithBody("Thanks for your order.").
+	Build()
+```
+
+- The name is optional: `WithReplyTo("", "support@example.com")` sends a bare address. Leave `WithReplyTo` out for no Reply-To.
+- `Build` rejects a name with CR/LF/NUL or longer than `ValidMaxReplyToNameLength` (100), a name without an address, and an address that is not a single bare, printable-ASCII RFC 5322 address (`support@example.com`, not `Support <support@example.com>`) or not 3–254 characters long.
+- `MailerSMTP` writes `Reply-To` after `To`; a name with special characters is quoted and a non-ASCII name is RFC 2047 encoded (`Reply-To: =?utf-8?q?Atenci=C3=B3n_al_Cliente?= <support@example.com>`). `MailerMailgun` sends the same value as the `h:Reply-To` field. A message without Reply-To is rendered exactly as before.
+- Reply-To does not add a recipient, and `WithHeader("Reply-To", …)` stays refused, so there is one way to set it.
+
 ## Custom headers and a plain-text alternative
 
 Bulk and campaign mail should carry one-click unsubscribe headers (RFC 8058) and a plain-text part beside the HTML one:
@@ -252,7 +274,7 @@ content, err := mailer.NewMailContentBuilder().
 
 - `WithTextBody` requires `MimeTypeTextHTML`. With it, `MailerSMTP` sends `multipart/alternative`: the text part first, the HTML part last, both UTF-8 and quoted-printable, under a random boundary. Without it, the message is rendered exactly as before.
 - `MailerMailgun` sends the text as the `text` field beside `html`, and each custom header as an `h:<Name>` field.
-- `WithHeader` keeps the order headers are added. `Build` rejects a name that is not an RFC 5322 field name (printable ASCII, no space or colon), an empty value, a value with CR/LF/NUL or non-ASCII bytes, a name given twice in any letter case, more than `ValidMaxHeaders` headers, and the fields the library sets or that would add a recipient: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To`, `Sender`, `Return-Path`, and every `Content-*` and `Resent-*` field.
+- `WithHeader` keeps the order headers are added. `Build` rejects a name that is not an RFC 5322 field name (printable ASCII, no space or colon), an empty value, a value with CR/LF/NUL or non-ASCII bytes, a name given twice in any letter case, more than `ValidMaxHeaders` headers, and the fields the library sets or that would add a recipient: `From`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Message-ID`, `MIME-Version`, `Reply-To` (use `WithReplyTo`), `Sender`, `Return-Path`, and every `Content-*` and `Resent-*` field.
 
 ```mermaid
 flowchart TD
@@ -263,7 +285,7 @@ flowchart TD
 
 ## Custom transports
 
-`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `MimeType()`, `Subject()`, `Body()`, `TextBody()`, `Headers()`), so any backend can implement `MailerService`:
+`MailContent` exposes read accessors (`FromName()`, `FromAddress()`, `ToName()`, `ToAddress()`, `ReplyToName()`, `ReplyToAddress()`, `MimeType()`, `Subject()`, `Body()`, `TextBody()`, `Headers()`), so any backend can implement `MailerService`:
 
 ```go
 type ConsoleMailer struct{}

@@ -252,6 +252,9 @@ func renderMessage(content MailContent, newBoundary func() string) ([]byte, erro
 	var b strings.Builder
 	writeHeader(&b, "From", fmt.Sprintf("%s <%s>", content.fromName, content.fromAddress))
 	writeHeader(&b, "To", fmt.Sprintf("%s <%s>", content.toName, content.toAddress))
+	if replyTo := formatReplyTo(content); replyTo != "" {
+		writeHeader(&b, "Reply-To", replyTo)
+	}
 	writeHeader(&b, "Subject", content.subject)
 	b.WriteString(content.headers)
 	writeHeader(&b, "MIME-Version", "1.0")

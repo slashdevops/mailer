@@ -5,8 +5,8 @@ through something other than the built-in transports — another provider API
 (Amazon SES, SendGrid, Postmark), a message bus, or a test double — implement
 the `MailerService` interface:
 
-> Mailgun no longer needs this: `MailerMailgun` ships with the library. Read it
-> (`mailgun.go`) as a worked example of everything below.
+> Mailgun and Resend no longer need this: `MailerMailgun` and `MailerResend` ship with the library. Read
+> them (`mailgun.go`, `resend.go`) as worked examples of everything below.
 
 ```go
 type MailerService interface {

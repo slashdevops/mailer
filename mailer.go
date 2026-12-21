@@ -95,10 +95,11 @@ const (
 	// KindUnknown is the zero value: an error not produced by this package, or
 	// a MailerError built without a Kind.
 	KindUnknown ErrorKind = ""
-	// KindInvalidContent is a MailContentBuilder.Build validation failure.
+	// KindInvalidContent is a MailContentBuilder.Build validation failure, or
+	// an idempotency key (WithIdempotencyKey) MailerResend refuses.
 	KindInvalidContent ErrorKind = "invalid_content"
 	// KindInvalidConfig is a transport configuration rejected by its
-	// constructor (NewMailerSMTP, NewMailerMailgun).
+	// constructor (NewMailerSMTP, NewMailerMailgun, NewMailerResend).
 	KindInvalidConfig ErrorKind = "invalid_config"
 	// KindConnect is a failure to open the connection: the dial failed or was
 	// refused (also by a DialContext hook), the server refused the session in
@@ -172,6 +173,10 @@ type MailerError struct {
 	Kind ErrorKind
 	// StatusCode is the HTTP status of a KindHTTPStatus error, and 0 otherwise.
 	StatusCode int
+	// ProviderCode is the error name an HTTP API gave with a KindHTTPStatus
+	// error, such as Resend's "validation_error" or "rate_limit_exceeded",
+	// and "" otherwise. It is a stable identifier, safe to log and match.
+	ProviderCode string
 	// SMTPCode is the reply code when an SMTP server answered a command with
 	// an error (such as 535 or 550), and 0 otherwise. A 4xx code is temporary
 	// and a 5xx code permanent (RFC 5321 section 4.2.1).

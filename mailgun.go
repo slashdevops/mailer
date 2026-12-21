@@ -127,8 +127,8 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 	}
 
 	form := url.Values{}
-	form.Set("from", formatMailgunAddress(content.FromName(), content.FromAddress()))
-	form.Set("to", formatMailgunAddress(content.ToName(), content.ToAddress()))
+	form.Set("from", formatAPIAddress(content.FromName(), content.FromAddress()))
+	form.Set("to", formatAPIAddress(content.ToName(), content.ToAddress()))
 	form.Set("subject", content.Subject())
 
 	// text and html are DIFFERENT fields at Mailgun, and putting the body under
@@ -186,12 +186,13 @@ func (m *MailerMailgun) Send(ctx context.Context, content MailContent) error {
 	return nil
 }
 
-// formatMailgunAddress renders a recipient as RFC 5322 wants it.
+// formatAPIAddress renders a sender or recipient for an HTTP API (Mailgun,
+// Resend) as RFC 5322 wants it.
 //
 // An unquoted display name containing a comma would split one recipient into
 // two, so any name carrying a special character is quoted. An empty name yields
 // the bare address rather than a stray "<>" prefix.
-func formatMailgunAddress(name, address string) string {
+func formatAPIAddress(name, address string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return address

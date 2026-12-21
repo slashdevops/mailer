@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Resend transport: `MailerResend` and `NewMailerResend(MailerResendConf)`
+  post JSON to Resend's send-email endpoint (`DefaultResendAPIURL`) with a
+  bearer API key and a `User-Agent` (`DefaultResendUserAgent` unless
+  `UserAgent` is set), which Resend requires. It sends `html` or `text` from
+  the MIME type, `text` beside `html` for a text alternative, `reply_to`, and
+  the custom headers as `headers`. `from` is `Name <address>`; `to` and
+  `reply_to` are bare addresses, the only form Resend documents for them. A
+  failure is `KindHTTPStatus` with Resend's error name in `ProviderCode`;
+  Resend's message text is left out of the error, as it can quote an address. The configuration is validated up front:
+  an https URL, a printable-ASCII key of `ValidMinResendAPIKeyLength`–
+  `ValidMaxResendAPIKeyLength` characters and a User-Agent of at most
+  `ValidMaxResendUserAgentLength`.
+- `WithIdempotencyKey(ctx, key)` and `IdempotencyKeyFrom(ctx)`: `MailerResend`
+  sends the key as `Idempotency-Key`, so Resend delivers a retried message
+  once within 24 hours. A key that is not printable ASCII of
+  `ValidMinIdempotencyKeyLength`–`ValidMaxIdempotencyKeyLength` characters is
+  refused with `KindInvalidContent`. The other transports ignore it.
+- `MailerError.ProviderCode`: the error name an HTTP API returned with a
+  `KindHTTPStatus` error, such as Resend's `validation_error` or
+  `rate_limit_exceeded`. Empty for Mailgun and SMTP.
+
+## [1.3.0] - 2026-12-11
+
+### Added
+
 - Reply-To: `MailContentBuilder.WithReplyTo(name, address)` and the
   `MailContent.ReplyToName()` and `MailContent.ReplyToAddress()` accessors.
   The name is optional. `Build` refuses CR/LF/NUL in either, a name longer

@@ -5,8 +5,9 @@ for Go applications.
 It features a queue-based dispatcher (MailService) backed by a pool of worker
 goroutines, so applications can enqueue validated messages quickly without
 blocking on delivery. Delivery is performed by any implementation of the
-MailerService interface; two standard-library transports -- SMTP (MailerSMTP) with
-TLS/STARTTLS and authentication is included.
+MailerService interface; three standard-library transports are included:
+SMTP (MailerSMTP) with TLS/STARTTLS and authentication, Mailgun
+(MailerMailgun) and Resend (MailerResend).
 
 Key features:
 
@@ -18,6 +19,9 @@ Key features:
   - Mailgun transport (MailerMailgun) over the messages HTTP API, for
     environments where outbound SMTP ports are blocked and for synchronous
     delivery errors.
+  - Resend transport (MailerResend) over its JSON HTTP API, with an optional
+    Idempotency-Key from WithIdempotencyKey and the provider's error name in
+    MailerError.ProviderCode.
   - SMTP transport with implicit TLS (SMTPS), opportunistic/required STARTTLS,
     PLAIN auth, a configurable dial timeout and EHLO name, and an optional
     DialContext hook that opens every connection (for example, to refuse
